@@ -304,6 +304,73 @@ public enum AgentBackendChoice: String, Codable, Sendable, CaseIterable, Identif
     }
 }
 
+public enum ClaudeSpeed: String, Codable, Sendable, CaseIterable {
+    case cliDefault
+    case standard
+    case fast
+
+    public static func supportsFastMode(model: String?) -> Bool {
+        switch model?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "opus", "best", "claude-opus-5-5", "claude-opus-5", "fable", "claude-fable-5-2":
+            return true
+        default:
+            return false
+        }
+    }
+}
+
+public enum ClaudeThinkingLevel: String, Codable, Sendable, CaseIterable {
+    case cueDefault
+    case cliDefault
+    case low
+    case medium
+    case high
+    case xhigh
+    case max
+
+    public var displayName: String {
+        switch self {
+        case .cueDefault: return "Cue Default"
+        case .cliDefault: return "CLI Default"
+        case .xhigh: return "Extra High"
+        default: return rawValue.capitalized
+        }
+    }
+}
+
+public enum CodexSpeed: String, Codable, Sendable, CaseIterable {
+    case cliDefault
+    case standard = "default"
+    case fast
+    case ultrafast
+}
+
+public enum CodexThinkingLevel: String, Codable, Sendable {
+    case cliDefault
+    case none
+    case minimal
+    case low
+    case medium
+    case high
+    case xhigh
+    case max
+    case ultra
+
+    public var displayName: String {
+        switch self {
+        case .cliDefault: return "CLI Default"
+        case .none: return "None"
+        case .minimal: return "Minimal"
+        case .low: return "Low"
+        case .medium: return "Medium"
+        case .high: return "High"
+        case .xhigh: return "Extra High"
+        case .max: return "Max"
+        case .ultra: return "Ultra"
+        }
+    }
+}
+
 public struct PostCallReport: Identifiable, Codable, Sendable, Equatable {
     public let id: UUID
     public let title: String
@@ -382,9 +449,14 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public var backendChoice: AgentBackendChoice
     public var claudeCLIPath: String
     public var codexCLIPath: String
+    public var speechModelID = SpeechModel.appleID
     public var claudeFastModel: String
     public var claudeDeepModel: String
+    public var claudeSpeed: ClaudeSpeed
+    public var claudeThinkingLevel: ClaudeThinkingLevel
     public var codexModel: String
+    public var codexSpeed: CodexSpeed
+    public var codexThinkingLevel: CodexThinkingLevel
     public var stealthModeEnabled: Bool
     public var autoDetectCalls: Bool
     /// When enabled, automatically stops listening and exports notes after the active call ends or goes quiet.
@@ -482,7 +554,11 @@ public struct AppSettings: Codable, Sendable, Equatable {
         codexCLIPath: String = "",
         claudeFastModel: String,
         claudeDeepModel: String,
+        claudeSpeed: ClaudeSpeed = .cliDefault,
+        claudeThinkingLevel: ClaudeThinkingLevel = .cueDefault,
         codexModel: String,
+        codexSpeed: CodexSpeed = .cliDefault,
+        codexThinkingLevel: CodexThinkingLevel = .cliDefault,
         stealthModeEnabled: Bool,
         autoDetectCalls: Bool,
         autoEndCalls: Bool = true,
@@ -513,7 +589,11 @@ public struct AppSettings: Codable, Sendable, Equatable {
         self.codexCLIPath = codexCLIPath
         self.claudeFastModel = claudeFastModel
         self.claudeDeepModel = claudeDeepModel
+        self.claudeSpeed = claudeSpeed
+        self.claudeThinkingLevel = claudeThinkingLevel
         self.codexModel = codexModel
+        self.codexSpeed = codexSpeed
+        self.codexThinkingLevel = codexThinkingLevel
         self.stealthModeEnabled = stealthModeEnabled
         self.autoDetectCalls = autoDetectCalls
         self.autoEndCalls = autoEndCalls
@@ -542,13 +622,25 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = AppSettings.default
+        if let modelID = try c.decodeIfPresent(String.self, forKey: .speechModelID),
+           SpeechModel.catalog.contains(where: { $0.id == modelID }) {
+            self.speechModelID = modelID
+        }
         self.settingsVersion = try c.decodeIfPresent(Int.self, forKey: .settingsVersion) ?? 1
         self.backendChoice = try c.decodeIfPresent(AgentBackendChoice.self, forKey: .backendChoice) ?? d.backendChoice
         self.claudeCLIPath = try c.decodeIfPresent(String.self, forKey: .claudeCLIPath) ?? d.claudeCLIPath
         self.codexCLIPath = try c.decodeIfPresent(String.self, forKey: .codexCLIPath) ?? d.codexCLIPath
         self.claudeFastModel = try c.decodeIfPresent(String.self, forKey: .claudeFastModel) ?? d.claudeFastModel
         self.claudeDeepModel = try c.decodeIfPresent(String.self, forKey: .claudeDeepModel) ?? d.claudeDeepModel
+        self.claudeSpeed = try c.decodeIfPresent(String.self, forKey: .claudeSpeed)
+            .flatMap(ClaudeSpeed.init(rawValue:)) ?? d.claudeSpeed
+        self.claudeThinkingLevel = try c.decodeIfPresent(String.self, forKey: .claudeThinkingLevel)
+            .flatMap(ClaudeThinkingLevel.init(rawValue:)) ?? d.claudeThinkingLevel
         self.codexModel = try c.decodeIfPresent(String.self, forKey: .codexModel) ?? d.codexModel
+        self.codexSpeed = try c.decodeIfPresent(String.self, forKey: .codexSpeed)
+            .flatMap(CodexSpeed.init(rawValue:)) ?? d.codexSpeed
+        self.codexThinkingLevel = try c.decodeIfPresent(String.self, forKey: .codexThinkingLevel)
+            .flatMap(CodexThinkingLevel.init(rawValue:)) ?? d.codexThinkingLevel
         self.stealthModeEnabled = try c.decodeIfPresent(Bool.self, forKey: .stealthModeEnabled) ?? d.stealthModeEnabled
         self.autoDetectCalls = try c.decodeIfPresent(Bool.self, forKey: .autoDetectCalls) ?? d.autoDetectCalls
         self.autoEndCalls = try c.decodeIfPresent(Bool.self, forKey: .autoEndCalls) ?? true

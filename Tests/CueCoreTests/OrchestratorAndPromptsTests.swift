@@ -1,5 +1,6 @@
 @preconcurrency import AVFoundation
 import Foundation
+import Synchronization
 import Testing
 @testable import CueCore
 
@@ -325,6 +326,7 @@ struct OrchestratorAndPromptsTests {
         settings.backendChoice = .codexOnly
         settings.codexCLIPath = "/usr/bin/true"
         settings.useOnDeviceExtractor = false
+        settings.memoryEnabled = false
         settings.customVocabulary = "Acme Corp, Priya Nair\nSOC 2, acme corp"
         settings.exportDirectory = tmpExportDir
         store.settings = settings
@@ -2638,5 +2640,271 @@ struct OrchestratorAndPromptsTests {
 
         #expect(await store.overlappingInFlightQueryID(for: secondQuery) == nil)
         #expect(await store.registerResearchQueryIfNew(secondQuery) == true)
+    }
+
+    private struct NoOpAgentBackend: AgentBackend {
+        let name = "NoOp"
+        func run(
+            _ request: AgentRunRequest,
+            onStatus: (@Sendable (String) -> Void)?
+        ) async throws -> AgentRunResponse {
+            AgentRunResponse(text: "{}", backendName: name)
+        }
+    }
+
+    private actor StartupBufferingSpeechEngine: TranscriptionEngine {
+        nonisolated let name = "Startup Buffering Mock STT"
+        var micUpdates: [TranscriptionUpdate]
+        var remoteStartError: Error?
+        var onRemoteStart: (@Sendable () async -> Void)?
+        var stopAllCount = 0
+
+        init(
+            micUpdates: [TranscriptionUpdate] = [],
+            remoteStartError: Error? = nil,
+            onRemoteStart: (@Sendable () async -> Void)? = nil
+        ) {
+            self.micUpdates = micUpdates
+            self.remoteStartError = remoteStartError
+            self.onRemoteStart = onRemoteStart
+        }
+
+        func configure(
+            micUpdates: [TranscriptionUpdate],
+            remoteStartError: Error?,
+            onRemoteStart: (@Sendable () async -> Void)? = nil
+        ) {
+            self.micUpdates = micUpdates
+            self.remoteStartError = remoteStartError
+            self.onRemoteStart = onRemoteStart
+        }
+
+        func startChannel(
+            _ channel: AudioChannel,
+            audioStream: sending AsyncStream<AVAudioPCMBuffer>,
+            onUpdate: @escaping @Sendable (TranscriptionUpdate) -> Void
+        ) async throws {
+            switch channel {
+            case .localMic:
+                for update in micUpdates {
+                    onUpdate(update)
+                }
+            case .remoteSystem:
+                if let onRemoteStart {
+                    await onRemoteStart()
+                }
+                if let remoteStartError {
+                    throw remoteStartError
+                }
+            }
+        }
+
+        func stopAll() async {
+            stopAllCount += 1
+        }
+
+        func recordedStopAllCount() -> Int {
+            stopAllCount
+        }
+    }
+
+    @Test("CallOrchestrator buffers startup TranscriptionUpdates while .starting, flushes in order on .active, and accepts boundary finals while .finishing")
+    @MainActor
+    func orchestratorStartupBufferingFlushAndFinishingBoundary() async throws {
+        let suiteName = "com.cueapp.tests.startup-buffer.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let exportDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cue-startup-buffer-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: exportDir) }
+
+        let store = SettingsStore(userDefaults: defaults)
+        var settings = AppSettings.default
+        settings.memoryEnabled = false
+        settings.useOnDeviceExtractor = false
+        settings.useAppleCalendar = false
+        settings.exportDirectory = exportDir.path
+        store.settings = settings
+
+        let orchestrator = CallOrchestrator(
+            settingsStore: store,
+            speechEngine: MockTranscriptionEngine(),
+            backendFactory: { _, _ in NoOpAgentBackend() }
+        )
+
+        let base = Date(timeIntervalSince1970: 1_760_000_000)
+        orchestrator.state = .starting
+
+        let u1 = TranscriptionUpdate(channel: .localMic, text: "Opening line...", isFinal: false, timestamp: base)
+        let u2 = TranscriptionUpdate(channel: .localMic, text: "First startup sentence.", isFinal: true, timestamp: base.addingTimeInterval(1))
+        let u3 = TranscriptionUpdate(channel: .remoteSystem, text: "Second startup reply.", isFinal: true, timestamp: base.addingTimeInterval(2))
+        let u4 = TranscriptionUpdate(channel: .remoteSystem, text: "Third partial...", isFinal: false, timestamp: base.addingTimeInterval(3))
+
+        for update in [u1, u2, u3, u4] {
+            orchestrator.handleTranscriptionUpdate(update, fromOpenCapture: true)
+        }
+
+        // While .starting, updates are buffered without mutating transcript, volatile text, or contextStore.
+        #expect(orchestrator.pendingStartupUpdates.count == 4)
+        #expect(orchestrator.transcript.isEmpty)
+        #expect(orchestrator.volatileLocalText.isEmpty)
+        #expect(orchestrator.volatileRemoteText.isEmpty)
+        #expect(await orchestrator.contextStore.allSegments().isEmpty)
+
+        // Transition to .active and flush: buffered updates process in FIFO order and clear the buffer.
+        orchestrator.state = .active
+        orchestrator.flushPendingStartupUpdates()
+        await orchestrator.transcriptWriteTask?.value
+
+        #expect(orchestrator.pendingStartupUpdates.isEmpty)
+        #expect(orchestrator.transcript.map(\.text) == ["First startup sentence.", "Second startup reply."])
+        #expect(orchestrator.volatileLocalText.isEmpty)
+        #expect(orchestrator.volatileRemoteText == "Third partial...")
+        #expect(await orchestrator.contextStore.allSegments().map(\.text) == ["First startup sentence.", "Second startup reply."])
+
+        // While .finishing, open-capture final updates are still accepted cleanly, while non-finals or non-open-capture finals are ignored.
+        orchestrator.state = .finishing
+        orchestrator.volatileLocalText = ""
+        orchestrator.volatileRemoteText = ""
+
+        orchestrator.handleTranscriptionUpdate(
+            TranscriptionUpdate(channel: .remoteSystem, text: "Boundary final update.", isFinal: true, timestamp: base.addingTimeInterval(4)),
+            fromOpenCapture: true
+        )
+        orchestrator.handleTranscriptionUpdate(
+            TranscriptionUpdate(channel: .localMic, text: "Ignored finishing partial", isFinal: false, timestamp: base.addingTimeInterval(5)),
+            fromOpenCapture: true
+        )
+        orchestrator.handleTranscriptionUpdate(
+            TranscriptionUpdate(channel: .localMic, text: "Ignored detached final", isFinal: true, timestamp: base.addingTimeInterval(6)),
+            fromOpenCapture: false
+        )
+        await orchestrator.transcriptWriteTask?.value
+
+        #expect(orchestrator.transcript.map(\.text) == [
+            "First startup sentence.",
+            "Second startup reply.",
+            "Boundary final update."
+        ])
+        #expect(orchestrator.volatileLocalText.isEmpty)
+        #expect(orchestrator.volatileRemoteText.isEmpty)
+        #expect(await orchestrator.contextStore.allSegments().map(\.text) == [
+            "First startup sentence.",
+            "Second startup reply.",
+            "Boundary final update."
+        ])
+    }
+
+    @Test("CallOrchestrator flushes early channel-1 updates on successful start and discards them on failed startSession or resumeLastSession")
+    @MainActor
+    func orchestratorStartupPipelineSuccessAndFailureDiscard() async throws {
+        let suiteName = "com.cueapp.tests.startup-pipeline.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let exportDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cue-startup-pipeline-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: exportDir) }
+
+        let store = SettingsStore(userDefaults: defaults)
+        var settings = AppSettings.default
+        settings.memoryEnabled = false
+        settings.useOnDeviceExtractor = false
+        settings.useAppleCalendar = false
+        settings.autoEndCalls = false
+        settings.exportDirectory = exportDir.path
+        store.settings = settings
+
+        let base = Date(timeIntervalSince1970: 1_760_000_100)
+        let speechEngine = StartupBufferingSpeechEngine()
+        let orchestrator = CallOrchestrator(
+            settingsStore: store,
+            speechEngine: speechEngine,
+            nowProvider: { base },
+            backendFactory: { _, _ in NoOpAgentBackend() }
+        )
+
+        func makeTestStreams() -> DualAudioStreams {
+            let (micStream, micCont) = AsyncStream.makeStream(of: AVAudioPCMBuffer.self)
+            let (remoteStream, remoteCont) = AsyncStream.makeStream(of: AVAudioPCMBuffer.self)
+            micCont.finish()
+            remoteCont.finish()
+            return DualAudioStreams(micStream: micStream, remoteStream: remoteStream)
+        }
+        orchestrator.testAudioStreamsProvider = { makeTestStreams() }
+
+        // 1. Failed startSession (second channel throws): early channel-1 updates are discarded cleanly.
+        await speechEngine.configure(
+            micUpdates: [
+                TranscriptionUpdate(channel: .localMic, text: "Failed start partial", isFinal: false, timestamp: base),
+                TranscriptionUpdate(channel: .localMic, text: "Failed start final.", isFinal: true, timestamp: base.addingTimeInterval(1))
+            ],
+            remoteStartError: SpeechModelError("Remote channel open failed"),
+            onRemoteStart: {
+                // Allow MainActor speechDelivery task to pull queued updates while state == .starting.
+                await Task.yield()
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+        )
+
+        await orchestrator.startSession(callLabel: "Failed Start", enableAudioCapture: true)
+        #expect(orchestrator.state == .idle)
+        #expect(orchestrator.errorMessage?.contains("Remote channel open failed") == true)
+        #expect(orchestrator.pendingStartupUpdates.isEmpty)
+        #expect(orchestrator.transcript.isEmpty)
+        #expect(orchestrator.volatileLocalText.isEmpty)
+        #expect(await orchestrator.contextStore.allSegments().isEmpty)
+        #expect(await speechEngine.recordedStopAllCount() == 1)
+
+        // 2. Successful startSession: early channel-1 updates buffered while .starting flush in order once .active.
+        let bufferedBeforeActive = Mutex(0)
+        await speechEngine.configure(
+            micUpdates: [
+                TranscriptionUpdate(channel: .localMic, text: "Opening greeting.", isFinal: true, timestamp: base.addingTimeInterval(2)),
+                TranscriptionUpdate(channel: .localMic, text: "Agenda review.", isFinal: true, timestamp: base.addingTimeInterval(3))
+            ],
+            remoteStartError: nil,
+            onRemoteStart: {
+                try? await Task.sleep(for: .milliseconds(20))
+                let count = await MainActor.run {
+                    #expect(orchestrator.state == .starting)
+                    #expect(orchestrator.transcript.isEmpty)
+                    return orchestrator.pendingStartupUpdates.count
+                }
+                bufferedBeforeActive.withLock { $0 = count }
+            }
+        )
+
+        await orchestrator.startSession(callLabel: "Successful Start", enableAudioCapture: true)
+        await orchestrator.transcriptWriteTask?.value
+        #expect(orchestrator.state == .active)
+        #expect(bufferedBeforeActive.withLock { $0 } == 2)
+        #expect(orchestrator.pendingStartupUpdates.isEmpty)
+        #expect(orchestrator.transcript.map(\.text) == ["Opening greeting.", "Agenda review."])
+        #expect(await orchestrator.contextStore.allSegments().map(\.text) == ["Opening greeting.", "Agenda review."])
+
+        // Stop session so it becomes resumable.
+        await orchestrator.stopSessionAndExport()
+        #expect(orchestrator.state == .idle)
+        #expect(orchestrator.canResumeLastSession)
+
+        // 3. Failed resumeLastSession (second channel throws): early channel-1 updates are discarded and prior session stays intact.
+        await speechEngine.configure(
+            micUpdates: [
+                TranscriptionUpdate(channel: .localMic, text: "Failed resume speech.", isFinal: true, timestamp: base.addingTimeInterval(10))
+            ],
+            remoteStartError: SpeechModelError("Resume remote channel failed"),
+            onRemoteStart: {
+                await Task.yield()
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+        )
+
+        await orchestrator.resumeLastSession(enableAudioCapture: true)
+        #expect(orchestrator.state == .idle)
+        #expect(orchestrator.canResumeLastSession)
+        #expect(orchestrator.errorMessage?.contains("Resume remote channel failed") == true)
+        #expect(orchestrator.pendingStartupUpdates.isEmpty)
+        #expect(orchestrator.transcript.map(\.text) == ["Opening greeting.", "Agenda review."])
+        #expect(await orchestrator.contextStore.allSegments().map(\.text) == ["Opening greeting.", "Agenda review."])
     }
 }

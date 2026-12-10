@@ -75,8 +75,12 @@ public final class CallOrchestrator {
 
     // Internal collaborators & task handles shared across extension files
     @ObservationIgnored let settingsStore: SettingsStore
-    @ObservationIgnored let audioManager = DualAudioCaptureManager()
-    @ObservationIgnored let speechEngine: any TranscriptionEngine
+    @ObservationIgnored private var audioManager: DualAudioCaptureManager?
+    @ObservationIgnored var speechEngine: any TranscriptionEngine
+    @ObservationIgnored private let injectedSpeechEngine: (any TranscriptionEngine)?
+    @ObservationIgnored private var speechUpdates: AsyncStream<TranscriptionUpdate>.Continuation?
+    @ObservationIgnored private var speechDelivery: Task<Void, Never>?
+    @ObservationIgnored var transcriptWriteTask: Task<Void, Never>?
     @ObservationIgnored let backendFactory: (@Sendable (AgentRole, AppSettings) -> any AgentBackend)?
     @ObservationIgnored let contextStore = CallContextStore()
     @ObservationIgnored let questionExtractor = AppleFoundationQuestionExtractor()
@@ -107,6 +111,8 @@ public final class CallOrchestrator {
     @ObservationIgnored internal var lastCoachNudgeAt: Date?
     @ObservationIgnored internal var preemptorCardUpdateState: [UUID: (lastUpdatedAt: Date, updateCount: Int)] = [:]
     @ObservationIgnored internal var activeExportPath: String?
+    @ObservationIgnored internal var testAudioStreamsProvider: (() async throws -> DualAudioStreams)?
+    @ObservationIgnored internal var pendingStartupUpdates: [TranscriptionUpdate] = []
     @ObservationIgnored internal var pendingGraceSegments: [TranscriptSegment] = []
     @ObservationIgnored internal var pendingGraceEchoRemovals: Set<UUID> = []
     @ObservationIgnored internal var forceCoachContextReseed: Bool = false
@@ -129,13 +135,14 @@ public final class CallOrchestrator {
 
     public init(
         settingsStore: SettingsStore,
-        speechEngine: any TranscriptionEngine = AppleSpeechEngine(),
+        speechEngine: (any TranscriptionEngine)? = nil,
         callEndMonitor: CallEndMonitor? = nil,
         nowProvider: @escaping @Sendable () -> Date = { Date() },
         backendFactory: (@Sendable (AgentRole, AppSettings) -> any AgentBackend)? = nil
     ) {
         self.settingsStore = settingsStore
-        self.speechEngine = speechEngine
+        self.injectedSpeechEngine = speechEngine
+        self.speechEngine = speechEngine ?? AppleSpeechEngine()
         self.backendFactory = backendFactory
         self.nowProvider = nowProvider
         self.callEndMonitor = callEndMonitor ?? CallEndMonitor(nowProvider: nowProvider)
@@ -195,6 +202,7 @@ public final class CallOrchestrator {
         resumableMarkdownPath = nil
         resumableEndedAt = nil
         pendingAutoEnd = nil
+        pendingStartupUpdates.removeAll()
         pendingGraceSegments.removeAll()
         pendingGraceEchoRemovals.removeAll()
         forceCoachContextReseed = false
@@ -228,6 +236,7 @@ public final class CallOrchestrator {
         guard sessionGeneration == startGeneration, state == .starting else { return }
 
         let currentSettings = settingsStore.settings
+        selectSpeechEngine(for: currentSettings)
         var initialVocabulary = currentSettings.parsedVocabularyTerms()
         if currentSettings.memoryEnabled {
             let hydration = await hydrateInitialMemoryOnCallStart(
@@ -246,10 +255,16 @@ public final class CallOrchestrator {
 
         if enableAudioCapture {
             do {
-                try await startAudioAndSpeechPipeline()
+                try await startAudioAndSpeechPipeline(generation: startGeneration)
+                guard sessionGeneration == startGeneration, state == .starting else { return }
             } catch {
-                audioManager.stop()
+                guard sessionGeneration == startGeneration, state == .starting else { return }
+                pendingStartupUpdates.removeAll()
+                audioManager?.stop()
                 await speechEngine.stopAll()
+                await finishSpeechDelivery()
+                guard sessionGeneration == startGeneration, state == .starting else { return }
+                pendingStartupUpdates.removeAll()
                 errorMessage = error.localizedDescription
                 state = .idle
                 return
@@ -274,6 +289,7 @@ public final class CallOrchestrator {
             startedAt: sessionStart,
             enabled: currentSettings.autoEndCalls
         )
+        flushPendingStartupUpdates()
         launchPrewarmTask(settings: currentSettings)
 
         launchPreCallBriefing(appName: callLabel)
@@ -292,13 +308,15 @@ public final class CallOrchestrator {
         let endingTrackedFamilyKey = trackedFamilyKey
         isPendingAutoFinalize = false
         queuedAutoFinalize = nil
+        pendingStartupUpdates.removeAll()
         callEndMonitor.stop()
         discardPendingAutoEndState()
         state = .finishing
 
         // Stop capture & background streams
-        audioManager.stop()
-        await speechEngine.stopAll()
+        audioManager?.stop()
+        await speechEngine.finishAfterInputEnds()
+        await finishSpeechDelivery()
         micLevel = 0
         remoteLevel = 0
         volatileLocalText = ""
@@ -401,6 +419,7 @@ public final class CallOrchestrator {
         )
 
         pendingAutoEnd = nil
+        pendingStartupUpdates.removeAll()
         pendingGraceSegments.removeAll()
         pendingGraceEchoRemovals.removeAll()
         isPendingAutoFinalize = false
@@ -419,19 +438,28 @@ public final class CallOrchestrator {
         state = .starting
         sessionGeneration &+= 1
 
+        let startGeneration = sessionGeneration
+        selectSpeechEngine(for: currentSettings)
         let baseVocabulary = currentSettings.mergedVocabularyTerms(dossier: dossier)
         let calendarVocabulary = activeCalendarMeeting?.vocabularyTerms ?? []
         let mergedVocabulary = calendarVocabulary.isEmpty
             ? baseVocabulary
             : VocabularyHelper.normalize(baseVocabulary + calendarVocabulary)
         await speechEngine.updateVocabulary(mergedVocabulary)
+        guard sessionGeneration == startGeneration, state == .starting else { return }
 
         if useAudioCapture {
             do {
-                try await startAudioAndSpeechPipeline()
+                try await startAudioAndSpeechPipeline(generation: startGeneration)
+                guard sessionGeneration == startGeneration, state == .starting else { return }
             } catch {
-                audioManager.stop()
+                guard sessionGeneration == startGeneration, state == .starting else { return }
+                pendingStartupUpdates.removeAll()
+                audioManager?.stop()
                 await speechEngine.stopAll()
+                await finishSpeechDelivery()
+                guard sessionGeneration == startGeneration, state == .starting else { return }
+                pendingStartupUpdates.removeAll()
                 lastReport = priorReport
                 resumableMarkdownPath = resumePath
                 resumableEndedAt = priorEndedAt
@@ -445,9 +473,11 @@ public final class CallOrchestrator {
         // Reset persistent coach cursors AND force a fresh context re-seed on the first resumed coach turn
         // so prewarmed subprocesses still receive the full dossier, findings, links, and recent transcript tail.
         await contextStore.resetPersistentCoachCursors()
+        guard sessionGeneration == startGeneration, state == .starting else { return }
         forceCoachContextReseed = true
 
         let existingSegments = await contextStore.allSegments()
+        guard sessionGeneration == startGeneration, state == .starting else { return }
         let existingRemoteCount = existingSegments.filter { $0.channel == .remoteSystem }.count
         let existingTotalCount = existingSegments.count
 
@@ -470,6 +500,7 @@ public final class CallOrchestrator {
             initialTotalSegmentCount: existingTotalCount,
             initialCalendarTiming: activeCalendarMeeting.map(Self.calendarTiming(from:))
         )
+        flushPendingStartupUpdates()
         launchPrewarmTask(settings: currentSettings)
 
         if dossier == nil {
@@ -576,58 +607,101 @@ public final class CallOrchestrator {
         }
     }
 
-    private func startAudioAndSpeechPipeline() async throws {
+    func selectSpeechEngine(for settings: AppSettings, files: SpeechModelFiles = .standard) {
+        if let injectedSpeechEngine {
+            speechEngine = injectedSpeechEngine
+        } else if let model = SpeechModel.catalog.first(where: { $0.id == settings.speechModelID }) {
+            let generation = sessionGeneration
+            speechEngine = HandySpeechEngine(model: model, files: files) { [weak self] message in
+                Task { @MainActor in
+                    guard let self, self.sessionGeneration == generation else { return }
+                    self.errorMessage = message
+                }
+            }
+        } else {
+            speechEngine = AppleSpeechEngine()
+        }
+    }
+
+    private func finishSpeechDelivery() async {
+        speechUpdates?.finish()
+        await speechDelivery?.value
+        speechUpdates = nil
+        speechDelivery = nil
+        await transcriptWriteTask?.value
+        transcriptWriteTask = nil
+    }
+
+    private func startAudioAndSpeechPipeline(generation: UInt64) async throws {
         let micThrottle = micLevelThrottle
         let remoteThrottle = remoteLevelThrottle
         micThrottle.reset()
         remoteThrottle.reset()
 
-        let streams = try await audioManager.start(
-            captureMic: true,
-            captureSystemAudio: true,
-            onMicLevel: { [weak self] level in
-                guard let throttled = micThrottle.ingest(level) else { return }
-                Task { @MainActor [weak self] in
-                    guard let self, self.state == .active else { return }
-                    self.micLevel = throttled
-                    self.callEndMonitor.recordAudioLevel(channel: .localMic, level: throttled)
+        guard sessionGeneration == generation, state == .starting else { throw CancellationError() }
+        let streams: DualAudioStreams
+        if let testAudioStreamsProvider {
+            streams = try await testAudioStreamsProvider()
+        } else {
+            let capture = DualAudioCaptureManager()
+            audioManager = capture
+            streams = try await capture.start(
+                captureMic: true,
+                captureSystemAudio: true,
+                onMicLevel: { [weak self] level in
+                    guard let throttled = micThrottle.ingest(level) else { return }
+                    Task { @MainActor [weak self] in
+                        guard let self, self.state == .active else { return }
+                        self.micLevel = throttled
+                        self.callEndMonitor.recordAudioLevel(channel: .localMic, level: throttled)
+                    }
+                },
+                onRemoteLevel: { [weak self] level in
+                    guard let throttled = remoteThrottle.ingest(level) else { return }
+                    Task { @MainActor [weak self] in
+                        guard let self, self.state == .active else { return }
+                        self.remoteLevel = throttled
+                        self.callEndMonitor.recordAudioLevel(channel: .remoteSystem, level: throttled)
+                    }
+                },
+                onRemoteSilentWarning: { [weak self] silent in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.state == .active else { return }
+                        self.remoteSilentWarning = silent
+                    }
+                },
+                onAudioRouteOrConfigChanged: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.state == .active else { return }
+                        self.callEndMonitor.recordRouteOrConfigChange()
+                    }
                 }
-            },
-            onRemoteLevel: { [weak self] level in
-                guard let throttled = remoteThrottle.ingest(level) else { return }
-                Task { @MainActor [weak self] in
-                    guard let self, self.state == .active else { return }
-                    self.remoteLevel = throttled
-                    self.callEndMonitor.recordAudioLevel(channel: .remoteSystem, level: throttled)
-                }
-            },
-            onRemoteSilentWarning: { [weak self] silent in
-                Task { @MainActor [weak self] in
-                    guard let self, self.state == .active else { return }
-                    self.remoteSilentWarning = silent
-                }
-            },
-            onAudioRouteOrConfigChanged: { [weak self] in
-                Task { @MainActor [weak self] in
-                    guard let self, self.state == .active else { return }
-                    self.callEndMonitor.recordRouteOrConfigChange()
-                }
-            }
-        )
-
-        if let micStream = streams.micStream {
-            try await speechEngine.startChannel(.localMic, audioStream: micStream) { [weak self] update in
-                Task { @MainActor [weak self] in
-                    self?.handleTranscriptionUpdate(update)
-                }
+            )
+            // Permission prompts can outlive the call that requested them.
+            guard sessionGeneration == generation, state == .starting else {
+                capture.stop()
+                throw CancellationError()
             }
         }
-        if let remoteStream = streams.remoteStream {
-            try await speechEngine.startChannel(.remoteSystem, audioStream: remoteStream) { [weak self] update in
-                Task { @MainActor [weak self] in
-                    self?.handleTranscriptionUpdate(update)
-                }
+
+        guard sessionGeneration == generation, state == .starting else {
+            throw CancellationError()
+        }
+        let (updates, sink) = AsyncStream.makeStream(of: TranscriptionUpdate.self)
+        speechUpdates = sink
+        speechDelivery = Task { [weak self] in
+            for await update in updates {
+                guard let self else { return }
+                self.handleTranscriptionUpdate(update, fromOpenCapture: true)
+                await self.transcriptWriteTask?.value
             }
+        }
+        if let micStream = streams.micStream {
+            try await speechEngine.startChannel(.localMic, audioStream: micStream) { sink.yield($0) }
+        }
+        guard sessionGeneration == generation, state == .starting else { throw CancellationError() }
+        if let remoteStream = streams.remoteStream {
+            try await speechEngine.startChannel(.remoteSystem, audioStream: remoteStream) { sink.yield($0) }
         }
     }
 
@@ -647,7 +721,9 @@ public final class CallOrchestrator {
                 disableThinking: true,
                 includeMCPServers: false,
                 includeCloudMCPServers: false,
-                includeUserSkills: false
+                includeUserSkills: false,
+                speed: settings.claudeSpeed,
+                thinkingLevel: settings.claudeThinkingLevel
             )
         } else {
             persistentCoachSession = nil
@@ -660,7 +736,7 @@ public final class CallOrchestrator {
                     settings: settings,
                     vocabularyTerms: vocabulary
                 ),
-                model: settings.claudeDeepModel.isEmpty ? "sonnet" : settings.claudeDeepModel,
+                model: settings.claudeDeepModel.isEmpty ? nil : settings.claudeDeepModel,
                 effort: "low",
                 allowTools: true,
                 readOnly: true,
@@ -671,7 +747,9 @@ public final class CallOrchestrator {
                 disableThinking: true,
                 includeMCPServers: true,
                 includeCloudMCPServers: false,
-                includeUserSkills: true
+                includeUserSkills: true,
+                speed: settings.claudeSpeed,
+                thinkingLevel: settings.claudeThinkingLevel
             )
         } else {
             warmResearchSession = nil
@@ -705,6 +783,7 @@ public final class CallOrchestrator {
     internal func discardPendingAutoEndState() {
         let wasPending = pendingAutoEnd != nil
         pendingAutoEnd = nil
+        pendingStartupUpdates.removeAll()
         pendingGraceSegments.removeAll()
         pendingGraceEchoRemovals.removeAll()
         if wasPending {
@@ -776,6 +855,7 @@ public final class CallOrchestrator {
         resumableMarkdownPath = nil
         resumableEndedAt = nil
         pendingAutoEnd = nil
+        pendingStartupUpdates.removeAll()
         pendingGraceSegments.removeAll()
         pendingGraceEchoRemovals.removeAll()
         forceCoachContextReseed = false
@@ -1180,15 +1260,31 @@ public final class CallOrchestrator {
         }
         switch settings.backendChoice {
         case .claudeOnly:
-            return ClaudeCLIBackend(cliPathOverride: settings.claudeCLIPath)
+            return ClaudeCLIBackend(
+                cliPathOverride: settings.claudeCLIPath,
+                speed: settings.claudeSpeed,
+                thinkingLevel: settings.claudeThinkingLevel
+            )
         case .codexOnly:
-            return CodexCLIBackend(cliPathOverride: settings.codexCLIPath)
+            return CodexCLIBackend(
+                cliPathOverride: settings.codexCLIPath,
+                speed: settings.codexSpeed,
+                thinkingLevel: settings.codexThinkingLevel
+            )
         case .hybridClaudeCodex:
             switch role {
             case .researchWorker, .postCallSync:
-                return CodexCLIBackend(cliPathOverride: settings.codexCLIPath)
+                return CodexCLIBackend(
+                    cliPathOverride: settings.codexCLIPath,
+                    speed: settings.codexSpeed,
+                    thinkingLevel: settings.codexThinkingLevel
+                )
             case .preCallBrief, .fastCoach, .preemptor, .postCallSummary, .memoryConsolidation:
-                return ClaudeCLIBackend(cliPathOverride: settings.claudeCLIPath)
+                return ClaudeCLIBackend(
+                    cliPathOverride: settings.claudeCLIPath,
+                    speed: settings.claudeSpeed,
+                    thinkingLevel: settings.claudeThinkingLevel
+                )
             }
         }
     }

@@ -30,6 +30,10 @@ struct VocabularyAndSettingsTests {
         """
         let decoded = try JSONDecoder().decode(AppSettings.self, from: Data(legacyJSON.utf8))
         #expect(decoded.useOnDeviceExtractor == false)
+        #expect(decoded.codexSpeed == .cliDefault)
+        #expect(decoded.codexThinkingLevel == .cliDefault)
+        #expect(decoded.claudeSpeed == .cliDefault)
+        #expect(decoded.claudeThinkingLevel == .cueDefault)
         #expect(decoded.customVocabulary == "")
         #expect(decoded.settingsVersion == 1)
         #expect(decoded.researchInstructions == "Custom prompt")
@@ -46,6 +50,54 @@ struct VocabularyAndSettingsTests {
         #expect(migrated.useOnDeviceExtractor == false)
         #expect(migrated.researchInstructions == "Custom prompt")
         #expect(migrated.postCallSyncPrompt == "Custom sync")
+    }
+
+    @Test("Resetting Advanced preserves the saved Codex model, speed, and thinking level")
+    @MainActor
+    func codexSettingsPersistence() throws {
+        let suiteName = "com.cueapp.tests.codex-settings.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = SettingsStore(userDefaults: defaults)
+        store.settings.codexModel = "test-model"
+        store.settings.codexSpeed = .fast
+        store.settings.codexThinkingLevel = .high
+        store.settings.codexCLIPath = "/custom/codex"
+
+        let reloaded = SettingsStore(userDefaults: defaults)
+        #expect(reloaded.settings.codexModel == "test-model")
+        #expect(reloaded.settings.codexSpeed == .fast)
+        #expect(reloaded.settings.codexThinkingLevel == .high)
+
+        reloaded.resetAdvancedToDefaults()
+        let reset = SettingsStore(userDefaults: defaults)
+        #expect(reset.settings.codexModel == "test-model")
+        #expect(reset.settings.codexSpeed == .fast)
+        #expect(reset.settings.codexThinkingLevel == .high)
+        #expect(reset.settings.codexCLIPath == "")
+    }
+
+    @Test("Resetting Advanced preserves the saved Claude model, speed, and thinking choices")
+    @MainActor
+    func claudeSettingsPersistence() throws {
+        let suiteName = "com.cueapp.tests.claude-settings.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = SettingsStore(userDefaults: defaults)
+        store.settings.claudeFastModel = "haiku"
+        store.settings.claudeDeepModel = "claude-opus-5-5"
+        store.settings.claudeSpeed = .fast
+        store.settings.claudeThinkingLevel = .xhigh
+        store.settings.claudeCLIPath = "/custom/claude"
+
+        let reloaded = SettingsStore(userDefaults: defaults)
+        #expect(reloaded.settings == store.settings)
+        reloaded.resetAdvancedToDefaults()
+        var expected = store.settings
+        expected.claudeCLIPath = ""
+        #expect(SettingsStore(userDefaults: defaults).settings == expected)
     }
 
     @Test("SettingsStore.migrateIfNeeded migrates v2 to v3 once, preserving custom fields and leaving v3 opt-in intact")

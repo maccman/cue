@@ -111,10 +111,15 @@ if [[ ! -f "$BIN_PATH" ]]; then
 fi
 
 rm -rf "$APP_DIR"
-mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$APP_DIR/Contents/Frameworks"
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/Cue"
+FRAMEWORK="CTranscribe.framework"
+ditto "$(dirname "$BIN_PATH")/$FRAMEWORK" "$APP_DIR/Contents/Frameworks/$FRAMEWORK"
+install_name_tool -change "@rpath/$FRAMEWORK/Versions/Current/CTranscribe" \
+  "@executable_path/../Frameworks/$FRAMEWORK/Versions/Current/CTranscribe" "$APP_DIR/Contents/MacOS/Cue"
 cp "$INFO_PLIST" "$APP_DIR/Contents/Info.plist"
 cp "$APP_ICON" "$APP_DIR/Contents/Resources/AppIcon.icns"
+cp -R "$ROOT/Resources/Licenses" "$APP_DIR/Contents/Resources/"
 
 BUILT_PLIST="$APP_DIR/Contents/Info.plist"
 if [[ -n "$VERSION_OVERRIDE" ]]; then
@@ -145,6 +150,11 @@ else
   echo "Signing Cue.app with identity '${SIGN_IDENTITY}' (Hardened Runtime)..."
 fi
 
+FRAMEWORK_SIGN_ARGS=(--force --sign "$SIGN_IDENTITY")
+if [[ "$SIGN_IDENTITY" != "-" ]]; then
+  FRAMEWORK_SIGN_ARGS+=(--options runtime --timestamp)
+fi
+codesign "${FRAMEWORK_SIGN_ARGS[@]}" "$APP_DIR/Contents/Frameworks/$FRAMEWORK"
 codesign "${SIGN_ARGS[@]}" "$APP_DIR"
 codesign --verify --deep --strict "$APP_DIR"
 echo "Built and verified: $APP_DIR (v${VERSION}, build ${BUILD_NUMBER})"

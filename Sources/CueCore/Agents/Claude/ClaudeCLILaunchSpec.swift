@@ -34,6 +34,14 @@ extension ClaudeCLIBackend {
         "Workflow"
     ]
 
+    internal static func supportsEffort(model: String?) -> Bool {
+        guard let normalized = model?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !normalized.isEmpty else {
+            return true
+        }
+        return normalized != "haiku" && !normalized.hasPrefix("claude-haiku-4-5")
+    }
+
     /// Builds deterministic `claude` CLI arguments and environment overrides for both one-shot and
     /// persistent `stream-json` sessions.
     public static func buildLaunchSpec(
@@ -49,7 +57,9 @@ extension ClaudeCLIBackend {
         disableThinking: Bool? = nil,
         includeMCPServers: Bool = true,
         includeCloudMCPServers: Bool = true,
-        includeUserSkills: Bool = true
+        includeUserSkills: Bool = true,
+        speed: ClaudeSpeed = .cliDefault,
+        thinkingLevel: ClaudeThinkingLevel = .cueDefault
     ) -> ClaudeCLILaunchSpec {
         var args = persistent
             ? [
@@ -66,25 +76,41 @@ extension ClaudeCLIBackend {
                 "--no-session-persistence"
             ]
         var envOverrides: [String: String] = [:]
+        var sessionSettings: [String: Bool] = [:]
 
+        let model = model?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let model, !model.isEmpty {
             args += ["--model", model]
         }
-        if let effort, !effort.isEmpty {
-            args += ["--effort", effort]
+        let supportsEffort = Self.supportsEffort(model: model)
+        let selectedThinking = supportsEffort || thinkingLevel == .cliDefault ? thinkingLevel : .cueDefault
+        switch selectedThinking {
+        case .cueDefault:
+            if let effort, !effort.isEmpty {
+                args += ["--effort", effort]
+            }
+            let effectiveDisableThinking = disableThinking ?? (!allowTools && (effort == nil || effort == "low"))
+            if effectiveDisableThinking {
+                sessionSettings["alwaysThinkingEnabled"] = false
+                envOverrides["MAX_THINKING_TOKENS"] = "0"
+            }
+        case .cliDefault:
+            break
+        case .low, .medium, .high, .xhigh, .max:
+            args += ["--effort", selectedThinking.rawValue]
+            envOverrides["CLAUDE_CODE_EFFORT_LEVEL"] = selectedThinking.rawValue
+            sessionSettings["alwaysThinkingEnabled"] = true
         }
         if let maxTurns, maxTurns > 0 {
             args += ["--max-turns", String(maxTurns)]
         }
 
-        // Disable extended thinking when requested or automatically on pure-reasoning low-effort
-        // turns (prevents Haiku 4.5 / Sonnet from burning 400-1400 hidden thinking tokens before
-        // emitting tiny JSON). Both the env var AND `--settings` override are needed when a user's
-        // settings file has `alwaysThinkingEnabled: true`.
-        let effectiveDisableThinking = disableThinking ?? (!allowTools && (effort == nil || effort == "low"))
-        if effectiveDisableThinking {
-            args += ["--settings", #"{"alwaysThinkingEnabled":false}"#]
-            envOverrides["MAX_THINKING_TOKENS"] = "0"
+        if speed != .cliDefault {
+            sessionSettings["fastMode"] = speed == .fast && ClaudeSpeed.supportsFastMode(model: model)
+        }
+        if !sessionSettings.isEmpty,
+           let data = try? JSONSerialization.data(withJSONObject: sessionSettings, options: .sortedKeys) {
+            args += ["--settings", String(decoding: data, as: UTF8.self)]
         }
 
         if !allowTools {
