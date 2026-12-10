@@ -31,6 +31,9 @@ struct SettingsView: View {
             generalTab
                 .tabItem { Label("General", systemImage: "gearshape") }
 
+            SpeechModelSettings(selection: binding(\.speechModelID))
+                .tabItem { Label("Transcription", systemImage: "waveform") }
+
             promptsTab
                 .tabItem { Label("Prompts", systemImage: "text.quote") }
         }
@@ -43,6 +46,9 @@ struct SettingsView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             refreshReadiness()
             refreshMemoryStats()
+        }
+        .onChange(of: settingsStore.settings.speechModelID) { _, _ in
+            refreshReadiness()
         }
         .onChange(of: settingsStore.settings.claudeCLIPath) { _, _ in
             refreshReadiness()
@@ -185,11 +191,13 @@ struct SettingsView: View {
                             status: readiness.microphone,
                             helpText: permissionHelpText(name: "Microphone", status: readiness.microphone)
                         )
-                        readinessPill(
-                            title: "Speech",
-                            status: readiness.speechRecognition,
-                            helpText: permissionHelpText(name: "Speech Recognition", status: readiness.speechRecognition)
-                        )
+                        if settingsStore.settings.speechModelID == SpeechModel.appleID {
+                            readinessPill(
+                                title: "Speech",
+                                status: readiness.speechRecognition,
+                                helpText: permissionHelpText(name: "Speech Recognition", status: readiness.speechRecognition)
+                            )
+                        }
                         readinessPill(
                             title: "Calendar",
                             status: readiness.calendar,
@@ -599,7 +607,7 @@ struct SettingsView: View {
                 )
 
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text("Names, companies, and acronyms (comma or line separated) to improve live transcription accuracy.")
+                    Text("Enter terms on separate lines or divide them with commas. Apple Speech uses them during transcription, and Cue shares them with the assistant.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()

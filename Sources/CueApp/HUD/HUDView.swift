@@ -252,6 +252,9 @@ struct HUDView: View {
         .onChange(of: settingsStore.settings.backendChoice) { _, _ in
             refreshReadiness()
         }
+        .onChange(of: settingsStore.settings.speechModelID) { _, _ in
+            refreshReadiness()
+        }
         .onChange(of: settingsStore.settings.claudeCLIPath) { _, _ in
             refreshReadiness()
         }

@@ -449,6 +449,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public var backendChoice: AgentBackendChoice
     public var claudeCLIPath: String
     public var codexCLIPath: String
+    public var speechModelID = SpeechModel.appleID
     public var claudeFastModel: String
     public var claudeDeepModel: String
     public var claudeSpeed: ClaudeSpeed
@@ -621,6 +622,10 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = AppSettings.default
+        if let modelID = try c.decodeIfPresent(String.self, forKey: .speechModelID),
+           SpeechModel.catalog.contains(where: { $0.id == modelID }) {
+            self.speechModelID = modelID
+        }
         self.settingsVersion = try c.decodeIfPresent(Int.self, forKey: .settingsVersion) ?? 1
         self.backendChoice = try c.decodeIfPresent(AgentBackendChoice.self, forKey: .backendChoice) ?? d.backendChoice
         self.claudeCLIPath = try c.decodeIfPresent(String.self, forKey: .claudeCLIPath) ?? d.claudeCLIPath

@@ -168,7 +168,7 @@ public actor AppleSpeechEngine: TranscriptionEngine {
                 }
 
                 guard let activeConverter = converter,
-                      let converted = Self.convertBuffer(buffer, using: activeConverter, to: targetFormat) else {
+                      let converted = SpeechAudioConverter.convert(buffer, using: activeConverter, to: targetFormat) else {
                     continue
                 }
 
@@ -314,58 +314,5 @@ public actor AppleSpeechEngine: TranscriptionEngine {
         let context = AnalysisContext()
         context.contextualStrings[.general] = terms
         return context
-    }
-
-    private nonisolated static func convertBuffer(
-        _ buffer: AVAudioPCMBuffer,
-        using converter: AVAudioConverter,
-        to targetFormat: AVAudioFormat
-    ) -> AVAudioPCMBuffer? {
-        let sourceRate = buffer.format.sampleRate
-        let targetRate = targetFormat.sampleRate
-        guard sourceRate.isFinite, sourceRate > 0, targetRate.isFinite, targetRate > 0 else {
-            return nil
-        }
-
-        if sourceRate == targetRate
-            && buffer.format.channelCount == targetFormat.channelCount
-            && buffer.format.commonFormat == targetFormat.commonFormat
-            && buffer.format.isInterleaved == targetFormat.isInterleaved {
-            return buffer
-        }
-
-        let ratio = targetRate / sourceRate
-        let estimated = ceil(Double(buffer.frameLength) * ratio) + 64
-        guard estimated.isFinite, estimated > 0, estimated <= 1_048_576 else {
-            return nil
-        }
-
-        let outFrames = AVAudioFrameCount(estimated)
-        guard let output = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: max(outFrames, 512)) else {
-            return nil
-        }
-
-        final class InputBox: @unchecked Sendable {
-            var consumed = false
-            let buffer: AVAudioPCMBuffer
-            init(_ buffer: AVAudioPCMBuffer) { self.buffer = buffer }
-        }
-        let box = InputBox(buffer)
-
-        var error: NSError?
-        let status = converter.convert(to: output, error: &error) { _, outStatus in
-            if box.consumed {
-                outStatus.pointee = .noDataNow
-                return nil
-            }
-            box.consumed = true
-            outStatus.pointee = .haveData
-            return box.buffer
-        }
-
-        guard error == nil, status != .error, output.frameLength > 0 else {
-            return nil
-        }
-        return output
     }
 }

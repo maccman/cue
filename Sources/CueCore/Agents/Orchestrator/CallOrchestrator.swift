@@ -75,8 +75,12 @@ public final class CallOrchestrator {
 
     // Internal collaborators & task handles shared across extension files
     @ObservationIgnored let settingsStore: SettingsStore
-    @ObservationIgnored let audioManager = DualAudioCaptureManager()
-    @ObservationIgnored let speechEngine: any TranscriptionEngine
+    @ObservationIgnored private var audioManager: DualAudioCaptureManager?
+    @ObservationIgnored var speechEngine: any TranscriptionEngine
+    @ObservationIgnored private let injectedSpeechEngine: (any TranscriptionEngine)?
+    @ObservationIgnored private var speechUpdates: AsyncStream<TranscriptionUpdate>.Continuation?
+    @ObservationIgnored private var speechDelivery: Task<Void, Never>?
+    @ObservationIgnored var transcriptWriteTask: Task<Void, Never>?
     @ObservationIgnored let backendFactory: (@Sendable (AgentRole, AppSettings) -> any AgentBackend)?
     @ObservationIgnored let contextStore = CallContextStore()
     @ObservationIgnored let questionExtractor = AppleFoundationQuestionExtractor()
@@ -129,13 +133,14 @@ public final class CallOrchestrator {
 
     public init(
         settingsStore: SettingsStore,
-        speechEngine: any TranscriptionEngine = AppleSpeechEngine(),
+        speechEngine: (any TranscriptionEngine)? = nil,
         callEndMonitor: CallEndMonitor? = nil,
         nowProvider: @escaping @Sendable () -> Date = { Date() },
         backendFactory: (@Sendable (AgentRole, AppSettings) -> any AgentBackend)? = nil
     ) {
         self.settingsStore = settingsStore
-        self.speechEngine = speechEngine
+        self.injectedSpeechEngine = speechEngine
+        self.speechEngine = speechEngine ?? AppleSpeechEngine()
         self.backendFactory = backendFactory
         self.nowProvider = nowProvider
         self.callEndMonitor = callEndMonitor ?? CallEndMonitor(nowProvider: nowProvider)
@@ -228,6 +233,7 @@ public final class CallOrchestrator {
         guard sessionGeneration == startGeneration, state == .starting else { return }
 
         let currentSettings = settingsStore.settings
+        selectSpeechEngine(for: currentSettings)
         var initialVocabulary = currentSettings.parsedVocabularyTerms()
         if currentSettings.memoryEnabled {
             let hydration = await hydrateInitialMemoryOnCallStart(
@@ -246,10 +252,13 @@ public final class CallOrchestrator {
 
         if enableAudioCapture {
             do {
-                try await startAudioAndSpeechPipeline()
+                try await startAudioAndSpeechPipeline(generation: startGeneration)
+                guard sessionGeneration == startGeneration, state == .starting else { return }
             } catch {
-                audioManager.stop()
+                guard sessionGeneration == startGeneration, state == .starting else { return }
+                audioManager?.stop()
                 await speechEngine.stopAll()
+                await finishSpeechDelivery()
                 errorMessage = error.localizedDescription
                 state = .idle
                 return
@@ -297,8 +306,9 @@ public final class CallOrchestrator {
         state = .finishing
 
         // Stop capture & background streams
-        audioManager.stop()
-        await speechEngine.stopAll()
+        audioManager?.stop()
+        await speechEngine.finishAfterInputEnds()
+        await finishSpeechDelivery()
         micLevel = 0
         remoteLevel = 0
         volatileLocalText = ""
@@ -419,19 +429,25 @@ public final class CallOrchestrator {
         state = .starting
         sessionGeneration &+= 1
 
+        let startGeneration = sessionGeneration
+        selectSpeechEngine(for: currentSettings)
         let baseVocabulary = currentSettings.mergedVocabularyTerms(dossier: dossier)
         let calendarVocabulary = activeCalendarMeeting?.vocabularyTerms ?? []
         let mergedVocabulary = calendarVocabulary.isEmpty
             ? baseVocabulary
             : VocabularyHelper.normalize(baseVocabulary + calendarVocabulary)
         await speechEngine.updateVocabulary(mergedVocabulary)
+        guard sessionGeneration == startGeneration, state == .starting else { return }
 
         if useAudioCapture {
             do {
-                try await startAudioAndSpeechPipeline()
+                try await startAudioAndSpeechPipeline(generation: startGeneration)
+                guard sessionGeneration == startGeneration, state == .starting else { return }
             } catch {
-                audioManager.stop()
+                guard sessionGeneration == startGeneration, state == .starting else { return }
+                audioManager?.stop()
                 await speechEngine.stopAll()
+                await finishSpeechDelivery()
                 lastReport = priorReport
                 resumableMarkdownPath = resumePath
                 resumableEndedAt = priorEndedAt
@@ -576,13 +592,39 @@ public final class CallOrchestrator {
         }
     }
 
-    private func startAudioAndSpeechPipeline() async throws {
+    func selectSpeechEngine(for settings: AppSettings, files: SpeechModelFiles = .standard) {
+        if let injectedSpeechEngine {
+            speechEngine = injectedSpeechEngine
+        } else if let model = SpeechModel.catalog.first(where: { $0.id == settings.speechModelID }) {
+            let generation = sessionGeneration
+            speechEngine = HandySpeechEngine(model: model, files: files) { [weak self] message in
+                Task { @MainActor in
+                    guard let self, self.sessionGeneration == generation else { return }
+                    self.errorMessage = message
+                }
+            }
+        } else {
+            speechEngine = AppleSpeechEngine()
+        }
+    }
+
+    private func finishSpeechDelivery() async {
+        speechUpdates?.finish()
+        await speechDelivery?.value
+        speechUpdates = nil
+        speechDelivery = nil
+    }
+
+    private func startAudioAndSpeechPipeline(generation: UInt64) async throws {
         let micThrottle = micLevelThrottle
         let remoteThrottle = remoteLevelThrottle
         micThrottle.reset()
         remoteThrottle.reset()
 
-        let streams = try await audioManager.start(
+        guard sessionGeneration == generation, state == .starting else { throw CancellationError() }
+        let capture = DualAudioCaptureManager()
+        audioManager = capture
+        let streams = try await capture.start(
             captureMic: true,
             captureSystemAudio: true,
             onMicLevel: { [weak self] level in
@@ -615,19 +657,26 @@ public final class CallOrchestrator {
             }
         )
 
-        if let micStream = streams.micStream {
-            try await speechEngine.startChannel(.localMic, audioStream: micStream) { [weak self] update in
-                Task { @MainActor [weak self] in
-                    self?.handleTranscriptionUpdate(update)
-                }
+        // Permission prompts can outlive the call that requested them.
+        guard sessionGeneration == generation, state == .starting else {
+            capture.stop()
+            throw CancellationError()
+        }
+        let (updates, sink) = AsyncStream.makeStream(of: TranscriptionUpdate.self)
+        speechUpdates = sink
+        speechDelivery = Task { [weak self] in
+            for await update in updates {
+                guard let self else { return }
+                self.handleTranscriptionUpdate(update, fromOpenCapture: true)
+                await self.transcriptWriteTask?.value
             }
         }
+        if let micStream = streams.micStream {
+            try await speechEngine.startChannel(.localMic, audioStream: micStream) { sink.yield($0) }
+        }
+        guard sessionGeneration == generation, state == .starting else { throw CancellationError() }
         if let remoteStream = streams.remoteStream {
-            try await speechEngine.startChannel(.remoteSystem, audioStream: remoteStream) { [weak self] update in
-                Task { @MainActor [weak self] in
-                    self?.handleTranscriptionUpdate(update)
-                }
-            }
+            try await speechEngine.startChannel(.remoteSystem, audioStream: remoteStream) { sink.yield($0) }
         }
     }
 

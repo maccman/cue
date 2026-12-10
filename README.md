@@ -22,7 +22,7 @@
 
 ---
 
-Cue is a pure-Swift, native macOS call copilot that listens to both sides of your call locally—including over AirPods and Bluetooth headphones—transcribes speech on-device with Apple `SpeechAnalyzer`, and runs a low-latency multi-agent pipeline through your existing **Claude Code** (`claude`) or **OpenAI Codex** (`codex`) CLI subscriptions.
+Cue is a native macOS call copilot. It transcribes both sides of your call on your Mac, including calls over AirPods and Bluetooth headphones. Live coaching runs through your existing **Claude Code** (`claude`) or **OpenAI Codex** (`codex`) CLI subscriptions.
 
 Because Cue delegates research directly to your local CLI harness, it has **zero hardcoded SaaS integrations**: it automatically benefits from whatever local skills, MCP servers, notes, calendars, CRMs, docs, and repositories you already use.
 
@@ -30,7 +30,7 @@ Because Cue delegates research directly to your local CLI harness, it has **zero
 
 - **Screen-Share Invisible HUD** — Built on a custom non-activating floating `NSPanel` with `sharingType = .none` (toggleable **Stealth Mode**). Keep briefs, charts, and answers visible to you while hidden from Zoom, Google Meet, Teams, Slack Huddles, OBS, and screenshots.
 - **Dual-Channel Core Audio Process Taps (AirPods & Headphones Ready)** — Captures remote call audio via macOS Core Audio Process Taps (`AudioHardwareCreateProcessTap` + `CATapDescription`) wrapped in a private HAL Aggregate Device alongside your local microphone (`AVAudioEngine`). No virtual audio drivers (BlackHole/Loopback) and no full Screen Recording permission required, with clean **You vs. Remote** speaker separation.
-- **On-Device `SpeechAnalyzer` + Custom Vocabulary Biasing** — Dual independent Apple `SpeechAnalyzer` / `SpeechTranscriber` pipelines run entirely on Apple Silicon. Configure domain terms, names, and acronyms in **Settings → General → Vocabulary**, automatically merged with attendees and topics discovered in your Pre-Call Brief, plus ASR phonetic self-correction during lookups.
+- **Live transcription on your Mac.** Cue starts with Apple Speech. To use a streaming model from Handy’s catalog, open **Settings → Transcription**. Click **Download**, then **Use model**. Your choice applies to both audio channels the next time you start or resume a call. With Apple Speech, you can add terms under **General → Vocabulary**.
 - **3-Tier Low-Latency Agentic Pipeline + Parallel Tool Fan-Out** — Combines an optional on-device **Tier 0** Apple Foundation Models extractor, a pre-warmed persistent **Tier 1** fast reflex coach (defaults to silence until high-signal), and concurrent **Tier 2** read-only research workers using a 2–3 turn parallel tool fan-out protocol—plus an automatic **Pre-Call Brief** and **Likely Next** preemption strategist.
 - **Rich Native Visual Cards** — Renders structured insights using native SwiftUI and Swift Charts: KPI metric strips, bar/horizontal-bar/line charts, compact tables, verbatim quote callouts, attendee cards, interactive talk-track checklists, and clickable link chips in a persistent **Docs** tray.
 - **Smart Auto Call Detection** — Monitors per-process Core Audio I/O activity and CoreMediaIO camera state across conferencing apps and browsers—automatically ignoring dictation and recording tools—and offers a one-click banner to start listening.
@@ -47,7 +47,7 @@ flowchart LR
     end
 
     subgraph ASR["On-Device Transcription"]
-        Speech["Apple SpeechAnalyzer<br/>(+ Custom Vocabulary Biasing)"]
+        Speech["Apple SpeechAnalyzer or<br/>downloaded streaming model"]
     end
 
     subgraph Pipeline["3-Tier Agentic Pipeline"]
@@ -103,12 +103,12 @@ open build/Cue.app
 
 ## Permissions
 
-On your first live call, macOS prompts for three local permissions:
+The permissions Cue uses depend on your transcription model.
 
 | Permission | Purpose |
 | --- | --- |
 | **Microphone** | Captures your local voice channel via `AVAudioEngine`. |
-| **Speech Recognition** | Runs Apple's on-device `SpeechAnalyzer` locally (raw audio never leaves your Mac for transcription). |
+| **Speech Recognition** | Used with Apple Speech. |
 | **System Audio Recording** | Captures remote call audio directly via Core Audio Process Taps—even over AirPods and Bluetooth headphones, without full Screen Recording access. |
 
 You can inspect live permission and CLI status anytime under **Cue → Settings → General → System Readiness**.
@@ -117,7 +117,7 @@ You can inspect live permission and CLI status anytime under **Cue → Settings 
 
 Cue is engineered to be local-first, read-only during live calls, and verifiable end to end:
 
-- **On-Device Audio & Zero Telemetry** — Microphone and system call audio are transcribed locally with Apple `SpeechAnalyzer`. Cue collects no analytics, telemetry, or automatic crash reports.
+- **On-device audio and privacy.** Cue transcribes microphone and system audio on your Mac with the selected model. Cue collects no analytics, telemetry, or automatic crash reports.
 - **Prompt-Injection-Aware Live Execution** — Live remote audio is untrusted input. In-call agents run strictly read-only; write actions only occur when you explicitly click **Sync Recap** after a call ends.
 - **Safe Link Validation** — Document and web chips enforce a strict safe URL scheme allowlist (`https`, `http`, `file`, `mailto`, and standard productivity app deep links), blocking dangerous schemes before opening or exporting.
 - **Deterministic Process Cleanup** — Every spawned `claude` / `codex` child process is tracked in a central process registry and terminated cleanly when a session ends or when Cue quits.

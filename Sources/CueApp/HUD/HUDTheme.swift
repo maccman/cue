@@ -330,7 +330,7 @@ struct SystemReadinessSnapshot: Equatable, Sendable {
 
         return SystemReadinessSnapshot(
             microphone: micStatus,
-            speechRecognition: speechStatus,
+            speechRecognition: settings.speechModelID == SpeechModel.appleID ? speechStatus : .ready,
             calendar: calendarStatus,
             claudePath: claude,
             codexPath: codex
