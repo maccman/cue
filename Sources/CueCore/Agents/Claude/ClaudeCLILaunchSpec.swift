@@ -34,6 +34,14 @@ extension ClaudeCLIBackend {
         "Workflow"
     ]
 
+    internal static func supportsEffort(model: String?) -> Bool {
+        guard let normalized = model?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !normalized.isEmpty else {
+            return true
+        }
+        return normalized != "haiku" && !normalized.hasPrefix("claude-haiku-4-5")
+    }
+
     /// Builds deterministic `claude` CLI arguments and environment overrides for both one-shot and
     /// persistent `stream-json` sessions.
     public static func buildLaunchSpec(
@@ -74,7 +82,7 @@ extension ClaudeCLIBackend {
         if let model, !model.isEmpty {
             args += ["--model", model]
         }
-        let supportsEffort = model?.lowercased().hasPrefix("claude-haiku-4-5") != true
+        let supportsEffort = Self.supportsEffort(model: model)
         let selectedThinking = supportsEffort || thinkingLevel == .cliDefault ? thinkingLevel : .cueDefault
         switch selectedThinking {
         case .cueDefault:

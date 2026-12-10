@@ -18,6 +18,8 @@ struct SettingsView: View {
     @State private var memoryActionMessage: String?
     @State private var codexSupportsStandardSpeed: Bool?
     @State private var codexModels: [CodexModelOption] = []
+    @State private var isLoadingCodexModels = false
+    @State private var codexModelDiscoveryFailed = false
     @State private var readiness = SystemReadinessSnapshot(
         microphone: .pending,
         speechRecognition: .pending,
@@ -31,7 +33,7 @@ struct SettingsView: View {
             generalTab
                 .tabItem { Label("General", systemImage: "gearshape") }
 
-            SpeechModelSettings(selection: binding(\.speechModelID))
+            SpeechModelSettings(selection: binding(\.speechModelID), onModelsChanged: refreshReadiness)
                 .tabItem { Label("Transcription", systemImage: "waveform") }
 
             promptsTab
@@ -59,13 +61,26 @@ struct SettingsView: View {
         .task(id: codexSettingsExecutable) {
             codexSupportsStandardSpeed = nil
             codexModels = []
-            guard let executable = codexSettingsExecutable else { return }
+            codexModelDiscoveryFailed = false
+            guard let executable = codexSettingsExecutable else {
+                isLoadingCodexModels = false
+                return
+            }
+            isLoadingCodexModels = true
             async let supported = CodexCLIBackend.supportsStandardSpeed(executable: executable)
-            async let models = CodexCLIBackend.availableModels(executable: executable)
-            let (standardSpeed, availableModels) = await (supported, models)
+            async let discovery = CodexCLIBackend.discoverModels(executable: executable)
+            let (standardSpeed, discoveryResult) = await (supported, discovery)
             guard !Task.isCancelled else { return }
+            isLoadingCodexModels = false
             codexSupportsStandardSpeed = standardSpeed
-            codexModels = availableModels
+            switch discoveryResult {
+            case .loaded(let availableModels):
+                codexModels = availableModels
+                codexModelDiscoveryFailed = false
+            case .failed:
+                codexModels = []
+                codexModelDiscoveryFailed = true
+            }
         }
         .onChange(of: settingsStore.settings.useAppleCalendar) { _, _ in
             calendarAccessFeedback = nil
@@ -191,13 +206,7 @@ struct SettingsView: View {
                             status: readiness.microphone,
                             helpText: permissionHelpText(name: "Microphone", status: readiness.microphone)
                         )
-                        if settingsStore.settings.speechModelID == SpeechModel.appleID {
-                            readinessPill(
-                                title: "Speech",
-                                status: readiness.speechRecognition,
-                                helpText: permissionHelpText(name: "Speech Recognition", status: readiness.speechRecognition)
-                            )
-                        }
+                        speechReadinessPill
                         readinessPill(
                             title: "Calendar",
                             status: readiness.calendar,
@@ -244,13 +253,47 @@ struct SettingsView: View {
         .init(id: "claude-fable-5-2", name: "Fable 5.2")
     ]
 
-    private func claudeModelPicker(_ label: String, selection: Binding<String>, emptyLabel: String) -> some View {
+    @ViewBuilder
+    private var speechReadinessPill: some View {
+        if settingsStore.settings.speechModelID == SpeechModel.appleID {
+            readinessPill(
+                title: "Speech",
+                status: readiness.speechRecognition,
+                helpText: permissionHelpText(name: "Speech Recognition", status: readiness.speechRecognition)
+            )
+        } else {
+            readinessPill(
+                title: "Speech",
+                status: readiness.isSpeechModelMissing ? .needsAttention : .ready,
+                helpText: localSpeechHelpText
+            )
+        }
+    }
+
+    private var localSpeechHelpText: String {
+        if let missingModel = readiness.missingSpeechModelName {
+            return "\(missingModel) transcription model isn't downloaded — open the Transcription tab to download it"
+        }
+        let modelName = SpeechModel.catalog.first { $0.id == settingsStore.settings.speechModelID }?.name ?? "Local"
+        return "\(modelName) transcription model is downloaded and ready"
+    }
+
+    private func claudeModelPicker(
+        _ label: String,
+        selection: Binding<String>,
+        emptyLabel: String,
+        includeEmptyOption: Bool = false
+    ) -> some View {
         let selected = selection.wrappedValue
+        let hasPresetChoice = Self.claudeModelChoices.contains(where: { $0.id == selected })
         return Picker(label, selection: selection) {
+            if includeEmptyOption {
+                Text(emptyLabel).tag("")
+            }
             ForEach(Self.claudeModelChoices) { model in
                 Text(model.name).tag(model.id)
             }
-            if !Self.claudeModelChoices.contains(where: { $0.id == selected }) {
+            if !hasPresetChoice && (!includeEmptyOption || !selected.isEmpty) {
                 Text(selected.isEmpty ? emptyLabel : selected).tag(selected)
             }
         }
@@ -261,8 +304,13 @@ struct SettingsView: View {
     private var claudeSettingsRows: some View {
         claudeModelPicker("Claude Fast Model", selection: binding(\.claudeFastModel), emptyLabel: "Haiku 4.5")
             .help("Used for live coaching, pre-call briefs and likely questions.")
-        claudeModelPicker("Claude Deep Model", selection: binding(\.claudeDeepModel), emptyLabel: "CLI Default")
-            .help("Used for deeper tasks that run through Claude Code.")
+        claudeModelPicker(
+            "Claude Deep Model",
+            selection: binding(\.claudeDeepModel),
+            emptyLabel: "CLI Default",
+            includeEmptyOption: true
+        )
+        .help("Used for deeper tasks that run through Claude Code.")
 
         let canUseFastMode = [settingsStore.settings.claudeFastModel, settingsStore.settings.claudeDeepModel]
             .contains { ClaudeSpeed.supportsFastMode(model: $0) }
@@ -303,12 +351,13 @@ struct SettingsView: View {
         Binding(
             get: { selectedCodexModel },
             set: { model in
+                let normalized = model.trimmingCharacters(in: .whitespacesAndNewlines)
                 var updated = settingsStore.settings
-                updated.codexModel = model
-                let option = codexModels.first { $0.slug == model }
+                updated.codexModel = normalized
+                let option = codexModels.first { $0.slug == normalized }
                 if updated.codexSpeed == .ultrafast,
                    option?.supportsUltrafast != true {
-                    updated.codexSpeed = codexSupportsStandardSpeed == false ? .cliDefault : .standard
+                    updated.codexSpeed = codexSupportsStandardSpeed == true ? .standard : .cliDefault
                 }
                 if updated.codexThinkingLevel != .cliDefault,
                    option?.thinkingLevels.contains(updated.codexThinkingLevel) != true {
@@ -320,25 +369,52 @@ struct SettingsView: View {
     }
 
     @ViewBuilder
-    private var codexSettingsRows: some View {
-        Picker("Codex Model", selection: codexModelSelection) {
-            Text("CLI Default").tag("")
-            ForEach(codexModels) { model in
-                Text(model.displayName).tag(model.slug)
-            }
-            if !selectedCodexModel.isEmpty && selectedCodexModelOption == nil {
-                Text(selectedCodexModel).tag(selectedCodexModel)
-            }
-        }
-        .pickerStyle(.menu)
-        .help("Model choices come from the Codex CLI.")
+    private var codexModelRow: some View {
+        if codexModelDiscoveryFailed || (!isLoadingCodexModels && codexModels.isEmpty) {
+            TextField(
+                "Codex Model",
+                text: binding(\.codexModel),
+                prompt: Text("CLI Default (e.g. gpt-5.4)")
+            )
+            .help("Enter a Codex model slug manually or leave blank for CLI Default.")
 
+            Text(codexModelFallbackMessage)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } else {
+            Picker("Codex Model", selection: codexModelSelection) {
+                Text("CLI Default").tag("")
+                ForEach(codexModels) { model in
+                    Text(model.displayName).tag(model.slug)
+                }
+                if !selectedCodexModel.isEmpty && selectedCodexModelOption == nil {
+                    Text(selectedCodexModel).tag(selectedCodexModel)
+                }
+            }
+            .pickerStyle(.menu)
+            .help("Model choices come from the Codex CLI.")
+        }
+    }
+
+    private var codexModelFallbackMessage: String {
+        if codexSettingsExecutable == nil {
+            return "Codex CLI wasn't found, so available models couldn't be listed. Enter a model slug manually or leave blank for CLI Default."
+        }
+        if codexModelDiscoveryFailed {
+            return "Model discovery from codex debug models failed. Enter a model slug manually or leave blank for CLI Default."
+        }
+        return "Model discovery from codex debug models returned no models. Enter a model slug manually or leave blank for CLI Default."
+    }
+
+    @ViewBuilder
+    private var codexSpeedRow: some View {
         Picker("Codex Speed", selection: binding(\.codexSpeed)) {
             Text("CLI Default").tag(CodexSpeed.cliDefault)
-            if codexSupportsStandardSpeed != false {
+            if codexSupportsStandardSpeed == true {
                 Text("Standard").tag(CodexSpeed.standard)
             } else if settingsStore.settings.codexSpeed == .standard {
-                Text("Standard (requires update)").tag(CodexSpeed.standard)
+                Text(codexSupportsStandardSpeed == false ? "Standard (requires update)" : "Standard")
+                    .tag(CodexSpeed.standard)
             }
             Text("Fast").tag(CodexSpeed.fast)
             if selectedCodexModelOption?.supportsUltrafast == true {
@@ -353,7 +429,10 @@ struct SettingsView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
+    }
 
+    @ViewBuilder
+    private var codexThinkingLevelRow: some View {
         let levels = selectedCodexModelOption?.thinkingLevels ?? []
         let savedLevel = settingsStore.settings.codexThinkingLevel
         Picker("Codex Thinking Level", selection: binding(\.codexThinkingLevel)) {
@@ -367,6 +446,13 @@ struct SettingsView: View {
         }
         .pickerStyle(.menu)
         .help("Choose a Codex model to see the thinking levels it supports.")
+    }
+
+    @ViewBuilder
+    private var codexSettingsRows: some View {
+        codexModelRow
+        codexSpeedRow
+        codexThinkingLevelRow
     }
 
     private var duringCallsSection: some View {

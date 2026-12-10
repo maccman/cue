@@ -16,7 +16,7 @@ struct HUDIdleView: View {
     }
 
     private var hasReadinessWarning: Bool {
-        state == .idle && (readiness.hasDeniedPermission || cliMissing)
+        state == .idle && (readiness.hasDeniedPermission || cliMissing || readiness.isSpeechModelMissing)
     }
 
     var body: some View {
@@ -156,6 +156,9 @@ struct HUDIdleView: View {
                 if readiness.speechRecognition == .needsAttention {
                     readinessLine("Speech Recognition access is denied in Privacy & Security.")
                 }
+                if let missingModel = readiness.missingSpeechModelName {
+                    readinessLine("\(missingModel) transcription model isn't downloaded. Download it in Settings → Transcription.")
+                }
                 if cliMissing {
                     readinessLine(missingCLIMessage)
                 }
@@ -170,7 +173,7 @@ struct HUDIdleView: View {
                     .controlSize(.mini)
                 }
 
-                if cliMissing {
+                if cliMissing || readiness.isSpeechModelMissing {
                     Button("Open Settings") {
                         onOpenSettings()
                     }

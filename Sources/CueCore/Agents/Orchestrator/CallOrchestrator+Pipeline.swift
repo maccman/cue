@@ -6,7 +6,11 @@ extension CallOrchestrator {
     // MARK: - Transcription Handling
 
     func handleTranscriptionUpdate(_ update: TranscriptionUpdate, fromOpenCapture: Bool = false) {
-        let boundaryFinal = fromOpenCapture && update.isFinal && (state == .starting || state == .finishing)
+        if fromOpenCapture && state == .starting && !isPendingAutoFinalize {
+            pendingStartupUpdates.append(update)
+            return
+        }
+        let boundaryFinal = fromOpenCapture && update.isFinal && state == .finishing
         guard (state == .active || boundaryFinal), !isPendingAutoFinalize else { return }
 
         let speaker: String
@@ -47,7 +51,9 @@ extension CallOrchestrator {
                 appendBoundedLiveTranscript(seg)
                 callEndMonitor.recordAcceptedFinalSegment(seg, removedEchoCount: 1)
                 maybeHydrateMemoryEntitiesMidCall(for: seg)
+                let previousWrite = transcriptWriteTask
                 transcriptWriteTask = Task { [weak self] in
+                    await previousWrite?.value
                     guard let self else { return }
                     await self.contextStore.removeSegment(id: echoID)
                     await self.contextStore.appendFinalSegment(seg)
@@ -60,7 +66,9 @@ extension CallOrchestrator {
                 appendBoundedLiveTranscript(seg)
                 callEndMonitor.recordAcceptedFinalSegment(seg, removedEchoCount: echoIDs.count)
                 maybeHydrateMemoryEntitiesMidCall(for: seg)
+                let previousWrite = transcriptWriteTask
                 transcriptWriteTask = Task { [weak self] in
+                    await previousWrite?.value
                     guard let self else { return }
                     for echoID in echoIDs {
                         await self.contextStore.removeSegment(id: echoID)
@@ -72,7 +80,9 @@ extension CallOrchestrator {
                 appendBoundedLiveTranscript(seg)
                 callEndMonitor.recordAcceptedFinalSegment(seg)
                 maybeHydrateMemoryEntitiesMidCall(for: seg)
+                let previousWrite = transcriptWriteTask
                 transcriptWriteTask = Task { [weak self] in
+                    await previousWrite?.value
                     guard let self else { return }
                     await self.contextStore.appendFinalSegment(seg)
                     self.scheduleEventDrivenPipeline(for: seg)
@@ -89,6 +99,18 @@ extension CallOrchestrator {
                 text: update.text,
                 at: update.timestamp
             )
+        }
+    }
+
+    internal func flushPendingStartupUpdates() {
+        guard state == .active, !pendingStartupUpdates.isEmpty else {
+            pendingStartupUpdates.removeAll()
+            return
+        }
+        let buffered = pendingStartupUpdates
+        pendingStartupUpdates.removeAll()
+        for update in buffered {
+            handleTranscriptionUpdate(update, fromOpenCapture: true)
         }
     }
 

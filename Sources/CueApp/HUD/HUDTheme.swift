@@ -255,19 +255,22 @@ struct SystemReadinessSnapshot: Equatable, Sendable {
     let calendar: ReadinessStatus
     let claudePath: String?
     let codexPath: String?
+    let missingSpeechModelName: String?
 
     init(
         microphone: ReadinessStatus,
         speechRecognition: ReadinessStatus,
         calendar: ReadinessStatus = .pending,
         claudePath: String?,
-        codexPath: String?
+        codexPath: String?,
+        missingSpeechModelName: String? = nil
     ) {
         self.microphone = microphone
         self.speechRecognition = speechRecognition
         self.calendar = calendar
         self.claudePath = claudePath
         self.codexPath = codexPath
+        self.missingSpeechModelName = missingSpeechModelName
     }
 
     var hasAnyCLI: Bool {
@@ -276,6 +279,10 @@ struct SystemReadinessSnapshot: Equatable, Sendable {
 
     var hasDeniedPermission: Bool {
         microphone == .needsAttention || speechRecognition == .needsAttention
+    }
+
+    var isSpeechModelMissing: Bool {
+        missingSpeechModelName != nil
     }
 
     func activeCLIMissing(for choice: AgentBackendChoice) -> Bool {
@@ -299,7 +306,10 @@ struct SystemReadinessSnapshot: Equatable, Sendable {
         return URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy")
     }
 
-    static func evaluate(settings: AppSettings) -> SystemReadinessSnapshot {
+    static func evaluate(
+        settings: AppSettings,
+        speechModelFiles: SpeechModelFiles = .standard
+    ) -> SystemReadinessSnapshot {
         let micStatus: ReadinessStatus = switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized: .ready
         case .notDetermined: .pending
@@ -307,11 +317,22 @@ struct SystemReadinessSnapshot: Equatable, Sendable {
         @unknown default: .pending
         }
 
-        let speechStatus: ReadinessStatus = switch SFSpeechRecognizer.authorizationStatus() {
-        case .authorized: .ready
-        case .notDetermined: .pending
-        case .denied, .restricted: .needsAttention
-        @unknown default: .pending
+        let speechStatus: ReadinessStatus
+        let missingSpeechModelName: String?
+        if settings.speechModelID == SpeechModel.appleID {
+            speechStatus = switch SFSpeechRecognizer.authorizationStatus() {
+            case .authorized: .ready
+            case .notDetermined: .pending
+            case .denied, .restricted: .needsAttention
+            @unknown default: .pending
+            }
+            missingSpeechModelName = nil
+        } else if let model = SpeechModel.catalog.first(where: { $0.id == settings.speechModelID }) {
+            speechStatus = .ready
+            missingSpeechModelName = speechModelFiles.contains(model) ? nil : model.name
+        } else {
+            speechStatus = .ready
+            missingSpeechModelName = settings.speechModelID
         }
 
         let calendarStatus: ReadinessStatus
@@ -330,10 +351,11 @@ struct SystemReadinessSnapshot: Equatable, Sendable {
 
         return SystemReadinessSnapshot(
             microphone: micStatus,
-            speechRecognition: settings.speechModelID == SpeechModel.appleID ? speechStatus : .ready,
+            speechRecognition: speechStatus,
             calendar: calendarStatus,
             claudePath: claude,
-            codexPath: codex
+            codexPath: codex,
+            missingSpeechModelName: missingSpeechModelName
         )
     }
 

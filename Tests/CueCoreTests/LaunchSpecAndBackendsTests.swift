@@ -231,6 +231,169 @@ struct LaunchSpecAndBackendsTests {
         }
     }
 
+    @Test("CodexCLIBackend.discoverModels distinguishes failure from an empty catalog and visible models")
+    func codexDiscoverModelsFailureVsEmptyCatalog() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        // 1. Missing executable -> .failed
+        let missingPath = directory.appendingPathComponent("missing-codex").path
+        #expect(await CodexCLIBackend.discoverModels(executable: missingPath) == .failed)
+        #expect(await CodexCLIBackend.availableModels(executable: missingPath).isEmpty)
+
+        func makeScript(named name: String, body: String) throws -> String {
+            let url = directory.appendingPathComponent(name)
+            try body.write(to: url, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+            return url.path
+        }
+
+        // 2. Non-zero exit -> .failed
+        let nonZero = try makeScript(
+            named: "codex-nonzero",
+            body: """
+            #!/bin/sh
+            echo '{"models":[]}'
+            exit 1
+            """
+        )
+        #expect(await CodexCLIBackend.discoverModels(executable: nonZero) == .failed)
+
+        // 3. Invalid JSON -> .failed
+        let invalidJSON = try makeScript(
+            named: "codex-invalid-json",
+            body: """
+            #!/bin/sh
+            echo 'not valid json'
+            exit 0
+            """
+        )
+        #expect(await CodexCLIBackend.discoverModels(executable: invalidJSON) == .failed)
+
+        // 4. Exit 0 with empty catalog -> .loaded([])
+        let emptyCatalog = try makeScript(
+            named: "codex-empty",
+            body: """
+            #!/bin/sh
+            echo '{"models":[]}'
+            exit 0
+            """
+        )
+        #expect(await CodexCLIBackend.discoverModels(executable: emptyCatalog) == .loaded([]))
+
+        // 5. Exit 0 with visible and hidden models -> .loaded([visible])
+        let populated = try makeScript(
+            named: "codex-populated",
+            body: #"""
+            #!/bin/sh
+            echo '{"models":[{"slug":"visible-model","display_name":"Visible Model","visibility":"list"},{"slug":"hidden-model","display_name":"Hidden Model","visibility":"hide"}]}'
+            exit 0
+            """#
+        )
+        let result = await CodexCLIBackend.discoverModels(executable: populated)
+        guard case .loaded(let models) = result else {
+            Issue.record("Expected .loaded result for valid catalog, got \(result)")
+            return
+        }
+        #expect(models.map(\.slug) == ["visible-model"])
+        #expect(models.map(\.displayName) == ["Visible Model"])
+    }
+
+    @Test("CodexCLIBackend.loginCommandExecutable quotes custom paths safely and AgentBackendError formats login instructions")
+    func codexLoginCommandExecutableAndAuthError() async throws {
+        // Empty or whitespace override falls back to "codex".
+        #expect(
+            CodexCLIBackend.loginCommandExecutable(
+                resolvedExecutable: "/opt/homebrew/bin/codex",
+                cliPathOverride: ""
+            ) == "codex"
+        )
+        #expect(
+            CodexCLIBackend.loginCommandExecutable(
+                resolvedExecutable: "/opt/homebrew/bin/codex",
+                cliPathOverride: "   \t\n "
+            ) == "codex"
+        )
+
+        // Safe custom path stays unquoted.
+        #expect(
+            CodexCLIBackend.loginCommandExecutable(
+                resolvedExecutable: "/opt/homebrew/bin/codex",
+                cliPathOverride: "/opt/homebrew/bin/codex"
+            ) == "/opt/homebrew/bin/codex"
+        )
+
+        // Paths with spaces, single quotes, or shell metacharacters are POSIX single-quoted.
+        #expect(
+            CodexCLIBackend.loginCommandExecutable(
+                resolvedExecutable: "/opt/test user/bin/codex",
+                cliPathOverride: "/opt/test user/bin/codex"
+            ) == "'/opt/test user/bin/codex'"
+        )
+        #expect(
+            CodexCLIBackend.loginCommandExecutable(
+                resolvedExecutable: "/opt/it's a path/codex",
+                cliPathOverride: "/opt/it's a path/codex"
+            ) == "'/opt/it'\\''s a path/codex'"
+        )
+        #expect(
+            CodexCLIBackend.loginCommandExecutable(
+                resolvedExecutable: "/opt/bin/codex(1)",
+                cliPathOverride: "/opt/bin/codex(1)"
+            ) == "'/opt/bin/codex(1)'"
+        )
+
+        // AgentBackendError.authenticationRequired produces clean login instructions.
+        #expect(
+            AgentBackendError.authenticationRequired("codex").localizedDescription
+                .contains("Run `codex login`")
+        )
+        #expect(
+            AgentBackendError.authenticationRequired("/opt/homebrew/bin/codex").localizedDescription
+                .contains("Run `/opt/homebrew/bin/codex login`")
+        )
+        #expect(
+            AgentBackendError.authenticationRequired("'/opt/test user/bin/codex'").localizedDescription
+                .contains("Run `'/opt/test user/bin/codex' login`")
+        )
+
+        // End-to-end: a 401 failure with a custom Codex path containing a space quotes the resolved path in the error.
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("codex path \(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let executable = directory.appendingPathComponent("codex")
+        let script = """
+        #!/bin/sh
+        echo '{"type":"turn.failed","error":{"message":"401 Unauthorized: not logged in"}}'
+        exit 1
+        """
+        try script.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+
+        let backend = CodexCLIBackend(cliPathOverride: executable.path)
+        let request = AgentRunRequest(
+            role: .fastCoach,
+            prompt: "Coach",
+            systemPrompt: "",
+            allowTools: false,
+            workingDirectory: directory.path
+        )
+        do {
+            _ = try await backend.run(request)
+            Issue.record("Expected authenticationRequired error.")
+        } catch let error as AgentBackendError {
+            guard case .authenticationRequired(let command) = error else {
+                Issue.record("Expected authenticationRequired, got \(error)")
+                return
+            }
+            #expect(command == "'\(executable.path)'")
+            #expect(error.localizedDescription.contains("Run `'\(executable.path)' login`"))
+        }
+    }
+
     @Test("Claude speed and thinking choices apply to both launch formats", arguments: [false, true])
     func claudeSettingsLaunchSpec(persistent: Bool) {
         func spec(model: String, speed: ClaudeSpeed, thinking: ClaudeThinkingLevel) -> ClaudeCLILaunchSpec {
@@ -263,6 +426,56 @@ struct LaunchSpecAndBackendsTests {
         #expect(haiku.arguments.contains(#"{"alwaysThinkingEnabled":false,"fastMode":false}"#))
         #expect(haiku.arguments.contains("low"))
         #expect(haiku.environmentOverrides["MAX_THINKING_TOKENS"] == "0")
+    }
+
+    @Test("ClaudeCLIBackend.supportsEffort rejects haiku aliases and claude-haiku-4-5, and buildLaunchSpec omits effort/thinking for haiku")
+    func claudeHaikuAliasEffortGuard() {
+        for unsupported in ["haiku", "HAIKU", " haiku ", "claude-haiku-4-5", "claude-haiku-4-5-20251001"] {
+            #expect(!ClaudeCLIBackend.supportsEffort(model: unsupported), "Expected supportsEffort == false for \(unsupported)")
+        }
+        for supported in ["sonnet", "opus", "default", ""] as [String?] + [nil] {
+            #expect(ClaudeCLIBackend.supportsEffort(model: supported), "Expected supportsEffort == true for \(String(describing: supported))")
+        }
+
+        for thinking in [ClaudeThinkingLevel.max, .xhigh] {
+            for persistent in [false, true] {
+                let spec = ClaudeCLIBackend.buildLaunchSpec(
+                    persistent: persistent,
+                    model: "haiku",
+                    effort: nil,
+                    systemPrompt: "",
+                    allowTools: true,
+                    readOnly: true,
+                    allowWebSearch: false,
+                    disableThinking: false,
+                    speed: .fast,
+                    thinkingLevel: thinking
+                )
+                #expect(!spec.arguments.contains("--effort"))
+                #expect(spec.environmentOverrides["CLAUDE_CODE_EFFORT_LEVEL"] == nil)
+                #expect(!spec.arguments.contains { $0.contains(#""alwaysThinkingEnabled":true"#) })
+                #expect(spec.arguments.contains(#"{"fastMode":false}"#))
+
+                // Even when disableThinking is true (e.g. coach config), haiku must not enable thinking or export effort env.
+                let coachSpec = ClaudeCLIBackend.buildLaunchSpec(
+                    persistent: persistent,
+                    model: " haiku ",
+                    effort: nil,
+                    systemPrompt: "",
+                    allowTools: false,
+                    readOnly: true,
+                    allowWebSearch: false,
+                    disableThinking: true,
+                    speed: .cliDefault,
+                    thinkingLevel: thinking
+                )
+                #expect(!coachSpec.arguments.contains("--effort"))
+                #expect(coachSpec.environmentOverrides["CLAUDE_CODE_EFFORT_LEVEL"] == nil)
+                #expect(!coachSpec.arguments.contains { $0.contains(#""alwaysThinkingEnabled":true"#) })
+                #expect(coachSpec.arguments.contains(#"{"alwaysThinkingEnabled":false}"#))
+                #expect(coachSpec.environmentOverrides["MAX_THINKING_TOKENS"] == "0")
+            }
+        }
     }
 
     @Test("ClaudeCLIBackend.buildLaunchSpec configures fast no-tools coach/preemptor, MCP-preserving worker, strict no-MCP worker, and post-call sync")

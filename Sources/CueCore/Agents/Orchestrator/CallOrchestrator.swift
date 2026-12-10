@@ -111,6 +111,8 @@ public final class CallOrchestrator {
     @ObservationIgnored internal var lastCoachNudgeAt: Date?
     @ObservationIgnored internal var preemptorCardUpdateState: [UUID: (lastUpdatedAt: Date, updateCount: Int)] = [:]
     @ObservationIgnored internal var activeExportPath: String?
+    @ObservationIgnored internal var testAudioStreamsProvider: (() async throws -> DualAudioStreams)?
+    @ObservationIgnored internal var pendingStartupUpdates: [TranscriptionUpdate] = []
     @ObservationIgnored internal var pendingGraceSegments: [TranscriptSegment] = []
     @ObservationIgnored internal var pendingGraceEchoRemovals: Set<UUID> = []
     @ObservationIgnored internal var forceCoachContextReseed: Bool = false
@@ -200,6 +202,7 @@ public final class CallOrchestrator {
         resumableMarkdownPath = nil
         resumableEndedAt = nil
         pendingAutoEnd = nil
+        pendingStartupUpdates.removeAll()
         pendingGraceSegments.removeAll()
         pendingGraceEchoRemovals.removeAll()
         forceCoachContextReseed = false
@@ -256,9 +259,12 @@ public final class CallOrchestrator {
                 guard sessionGeneration == startGeneration, state == .starting else { return }
             } catch {
                 guard sessionGeneration == startGeneration, state == .starting else { return }
+                pendingStartupUpdates.removeAll()
                 audioManager?.stop()
                 await speechEngine.stopAll()
                 await finishSpeechDelivery()
+                guard sessionGeneration == startGeneration, state == .starting else { return }
+                pendingStartupUpdates.removeAll()
                 errorMessage = error.localizedDescription
                 state = .idle
                 return
@@ -283,6 +289,7 @@ public final class CallOrchestrator {
             startedAt: sessionStart,
             enabled: currentSettings.autoEndCalls
         )
+        flushPendingStartupUpdates()
         launchPrewarmTask(settings: currentSettings)
 
         launchPreCallBriefing(appName: callLabel)
@@ -301,6 +308,7 @@ public final class CallOrchestrator {
         let endingTrackedFamilyKey = trackedFamilyKey
         isPendingAutoFinalize = false
         queuedAutoFinalize = nil
+        pendingStartupUpdates.removeAll()
         callEndMonitor.stop()
         discardPendingAutoEndState()
         state = .finishing
@@ -411,6 +419,7 @@ public final class CallOrchestrator {
         )
 
         pendingAutoEnd = nil
+        pendingStartupUpdates.removeAll()
         pendingGraceSegments.removeAll()
         pendingGraceEchoRemovals.removeAll()
         isPendingAutoFinalize = false
@@ -445,9 +454,12 @@ public final class CallOrchestrator {
                 guard sessionGeneration == startGeneration, state == .starting else { return }
             } catch {
                 guard sessionGeneration == startGeneration, state == .starting else { return }
+                pendingStartupUpdates.removeAll()
                 audioManager?.stop()
                 await speechEngine.stopAll()
                 await finishSpeechDelivery()
+                guard sessionGeneration == startGeneration, state == .starting else { return }
+                pendingStartupUpdates.removeAll()
                 lastReport = priorReport
                 resumableMarkdownPath = resumePath
                 resumableEndedAt = priorEndedAt
@@ -461,9 +473,11 @@ public final class CallOrchestrator {
         // Reset persistent coach cursors AND force a fresh context re-seed on the first resumed coach turn
         // so prewarmed subprocesses still receive the full dossier, findings, links, and recent transcript tail.
         await contextStore.resetPersistentCoachCursors()
+        guard sessionGeneration == startGeneration, state == .starting else { return }
         forceCoachContextReseed = true
 
         let existingSegments = await contextStore.allSegments()
+        guard sessionGeneration == startGeneration, state == .starting else { return }
         let existingRemoteCount = existingSegments.filter { $0.channel == .remoteSystem }.count
         let existingTotalCount = existingSegments.count
 
@@ -486,6 +500,7 @@ public final class CallOrchestrator {
             initialTotalSegmentCount: existingTotalCount,
             initialCalendarTiming: activeCalendarMeeting.map(Self.calendarTiming(from:))
         )
+        flushPendingStartupUpdates()
         launchPrewarmTask(settings: currentSettings)
 
         if dossier == nil {
@@ -613,6 +628,8 @@ public final class CallOrchestrator {
         await speechDelivery?.value
         speechUpdates = nil
         speechDelivery = nil
+        await transcriptWriteTask?.value
+        transcriptWriteTask = nil
     }
 
     private func startAudioAndSpeechPipeline(generation: UInt64) async throws {
@@ -622,44 +639,52 @@ public final class CallOrchestrator {
         remoteThrottle.reset()
 
         guard sessionGeneration == generation, state == .starting else { throw CancellationError() }
-        let capture = DualAudioCaptureManager()
-        audioManager = capture
-        let streams = try await capture.start(
-            captureMic: true,
-            captureSystemAudio: true,
-            onMicLevel: { [weak self] level in
-                guard let throttled = micThrottle.ingest(level) else { return }
-                Task { @MainActor [weak self] in
-                    guard let self, self.state == .active else { return }
-                    self.micLevel = throttled
-                    self.callEndMonitor.recordAudioLevel(channel: .localMic, level: throttled)
+        let streams: DualAudioStreams
+        if let testAudioStreamsProvider {
+            streams = try await testAudioStreamsProvider()
+        } else {
+            let capture = DualAudioCaptureManager()
+            audioManager = capture
+            streams = try await capture.start(
+                captureMic: true,
+                captureSystemAudio: true,
+                onMicLevel: { [weak self] level in
+                    guard let throttled = micThrottle.ingest(level) else { return }
+                    Task { @MainActor [weak self] in
+                        guard let self, self.state == .active else { return }
+                        self.micLevel = throttled
+                        self.callEndMonitor.recordAudioLevel(channel: .localMic, level: throttled)
+                    }
+                },
+                onRemoteLevel: { [weak self] level in
+                    guard let throttled = remoteThrottle.ingest(level) else { return }
+                    Task { @MainActor [weak self] in
+                        guard let self, self.state == .active else { return }
+                        self.remoteLevel = throttled
+                        self.callEndMonitor.recordAudioLevel(channel: .remoteSystem, level: throttled)
+                    }
+                },
+                onRemoteSilentWarning: { [weak self] silent in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.state == .active else { return }
+                        self.remoteSilentWarning = silent
+                    }
+                },
+                onAudioRouteOrConfigChanged: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.state == .active else { return }
+                        self.callEndMonitor.recordRouteOrConfigChange()
+                    }
                 }
-            },
-            onRemoteLevel: { [weak self] level in
-                guard let throttled = remoteThrottle.ingest(level) else { return }
-                Task { @MainActor [weak self] in
-                    guard let self, self.state == .active else { return }
-                    self.remoteLevel = throttled
-                    self.callEndMonitor.recordAudioLevel(channel: .remoteSystem, level: throttled)
-                }
-            },
-            onRemoteSilentWarning: { [weak self] silent in
-                Task { @MainActor [weak self] in
-                    guard let self, self.state == .active else { return }
-                    self.remoteSilentWarning = silent
-                }
-            },
-            onAudioRouteOrConfigChanged: { [weak self] in
-                Task { @MainActor [weak self] in
-                    guard let self, self.state == .active else { return }
-                    self.callEndMonitor.recordRouteOrConfigChange()
-                }
+            )
+            // Permission prompts can outlive the call that requested them.
+            guard sessionGeneration == generation, state == .starting else {
+                capture.stop()
+                throw CancellationError()
             }
-        )
+        }
 
-        // Permission prompts can outlive the call that requested them.
         guard sessionGeneration == generation, state == .starting else {
-            capture.stop()
             throw CancellationError()
         }
         let (updates, sink) = AsyncStream.makeStream(of: TranscriptionUpdate.self)
@@ -711,7 +736,7 @@ public final class CallOrchestrator {
                     settings: settings,
                     vocabularyTerms: vocabulary
                 ),
-                model: settings.claudeDeepModel.isEmpty ? "sonnet" : settings.claudeDeepModel,
+                model: settings.claudeDeepModel.isEmpty ? nil : settings.claudeDeepModel,
                 effort: "low",
                 allowTools: true,
                 readOnly: true,
@@ -758,6 +783,7 @@ public final class CallOrchestrator {
     internal func discardPendingAutoEndState() {
         let wasPending = pendingAutoEnd != nil
         pendingAutoEnd = nil
+        pendingStartupUpdates.removeAll()
         pendingGraceSegments.removeAll()
         pendingGraceEchoRemovals.removeAll()
         if wasPending {
@@ -829,6 +855,7 @@ public final class CallOrchestrator {
         resumableMarkdownPath = nil
         resumableEndedAt = nil
         pendingAutoEnd = nil
+        pendingStartupUpdates.removeAll()
         pendingGraceSegments.removeAll()
         pendingGraceEchoRemovals.removeAll()
         forceCoachContextReseed = false

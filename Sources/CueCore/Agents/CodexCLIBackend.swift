@@ -1,17 +1,17 @@
 import Foundation
 
-public struct CodexModelOption: Decodable, Identifiable, Sendable {
+public struct CodexModelOption: Decodable, Equatable, Identifiable, Sendable {
     public let slug: String
     public let displayName: String
     fileprivate let visibility: String
     private let serviceTiers: [ServiceTier]?
     private let supportedReasoningLevels: [ReasoningLevel]?
 
-    private struct ServiceTier: Decodable, Sendable {
+    private struct ServiceTier: Decodable, Equatable, Sendable {
         let id: String
     }
 
-    private struct ReasoningLevel: Decodable, Sendable {
+    private struct ReasoningLevel: Decodable, Equatable, Sendable {
         let effort: String
     }
 
@@ -25,6 +25,11 @@ public struct CodexModelOption: Decodable, Identifiable, Sendable {
         slug == "gpt-6.2-sol" || slug == "gpt-6.2-astra"
             || serviceTiers?.contains { $0.id == CodexSpeed.ultrafast.rawValue } == true
     }
+}
+
+public enum CodexModelDiscoveryResult: Equatable, Sendable {
+    case loaded([CodexModelOption])
+    case failed
 }
 
 /// Runs OpenAI Codex CLI (`codex exec --json`) using the user's existing logged-in Codex subscription.
@@ -64,7 +69,7 @@ public final class CodexCLIBackend: AgentBackend, @unchecked Sendable {
         return version >= minimumStandardSpeedVersion
     }
 
-    public static func availableModels(executable: String) async -> [CodexModelOption] {
+    public static func discoverModels(executable: String) async -> CodexModelDiscoveryResult {
         struct Catalog: Decodable {
             let models: [CodexModelOption]
         }
@@ -75,13 +80,55 @@ public final class CodexCLIBackend: AgentBackend, @unchecked Sendable {
             workingDirectory: FileManager.default.homeDirectoryForCurrentUser.path,
             timeoutSeconds: 6,
             onLine: { _ in }
-        ), output.exitCode == 0, !output.stdoutTruncated else { return [] }
+        ), output.exitCode == 0, !output.stdoutTruncated else { return .failed }
 
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         let data = Data(output.stdoutLines.joined(separator: "\n").utf8)
-        guard let catalog = try? decoder.decode(Catalog.self, from: data) else { return [] }
-        return catalog.models.filter { $0.visibility == "list" }
+        guard let catalog = try? decoder.decode(Catalog.self, from: data) else { return .failed }
+        return .loaded(catalog.models.filter { $0.visibility == "list" })
+    }
+
+    public static func availableModels(executable: String) async -> [CodexModelOption] {
+        switch await discoverModels(executable: executable) {
+        case .loaded(let models):
+            return models
+        case .failed:
+            return []
+        }
+    }
+
+    internal static func loginCommandExecutable(resolvedExecutable: String, cliPathOverride: String) -> String {
+        guard !cliPathOverride.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return "codex"
+        }
+        guard !resolvedExecutable.isEmpty else {
+            return "codex"
+        }
+        let isShellSafe = resolvedExecutable.unicodeScalars.allSatisfy { scalar in
+            switch scalar.value {
+            case 0x30...0x39, // 0-9
+                 0x41...0x5A, // A-Z
+                 0x61...0x7A, // a-z
+                 0x2B,        // +
+                 0x2C,        // ,
+                 0x2D,        // -
+                 0x2E,        // .
+                 0x2F,        // /
+                 0x3A,        // :
+                 0x3D,        // =
+                 0x40,        // @
+                 0x5F:        // _
+                return true
+            default:
+                return false
+            }
+        }
+        if isShellSafe {
+            return resolvedExecutable
+        }
+        let escaped = resolvedExecutable.replacingOccurrences(of: "'", with: "'\\''")
+        return "'\(escaped)'"
     }
 
     public func run(
@@ -195,7 +242,11 @@ public final class CodexCLIBackend: AgentBackend, @unchecked Sendable {
             let normalized = diagnostic.lowercased()
             if normalized.contains("401 unauthorized") || normalized.contains("missing bearer or basic authentication")
                 || normalized.contains("not logged in") {
-                let error = AgentBackendError.authenticationRequired("codex")
+                let loginExecutable = Self.loginCommandExecutable(
+                    resolvedExecutable: executable,
+                    cliPathOverride: cliPathOverride
+                )
+                let error = AgentBackendError.authenticationRequired(loginExecutable)
                 CueLogger.shared.error("codex", "[\(request.role.rawValue)] \(error.localizedDescription)")
                 throw error
             }
