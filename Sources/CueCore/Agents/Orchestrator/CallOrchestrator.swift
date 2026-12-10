@@ -647,7 +647,9 @@ public final class CallOrchestrator {
                 disableThinking: true,
                 includeMCPServers: false,
                 includeCloudMCPServers: false,
-                includeUserSkills: false
+                includeUserSkills: false,
+                speed: settings.claudeSpeed,
+                thinkingLevel: settings.claudeThinkingLevel
             )
         } else {
             persistentCoachSession = nil
@@ -671,7 +673,9 @@ public final class CallOrchestrator {
                 disableThinking: true,
                 includeMCPServers: true,
                 includeCloudMCPServers: false,
-                includeUserSkills: true
+                includeUserSkills: true,
+                speed: settings.claudeSpeed,
+                thinkingLevel: settings.claudeThinkingLevel
             )
         } else {
             warmResearchSession = nil
@@ -1180,15 +1184,31 @@ public final class CallOrchestrator {
         }
         switch settings.backendChoice {
         case .claudeOnly:
-            return ClaudeCLIBackend(cliPathOverride: settings.claudeCLIPath)
+            return ClaudeCLIBackend(
+                cliPathOverride: settings.claudeCLIPath,
+                speed: settings.claudeSpeed,
+                thinkingLevel: settings.claudeThinkingLevel
+            )
         case .codexOnly:
-            return CodexCLIBackend(cliPathOverride: settings.codexCLIPath)
+            return CodexCLIBackend(
+                cliPathOverride: settings.codexCLIPath,
+                speed: settings.codexSpeed,
+                thinkingLevel: settings.codexThinkingLevel
+            )
         case .hybridClaudeCodex:
             switch role {
             case .researchWorker, .postCallSync:
-                return CodexCLIBackend(cliPathOverride: settings.codexCLIPath)
+                return CodexCLIBackend(
+                    cliPathOverride: settings.codexCLIPath,
+                    speed: settings.codexSpeed,
+                    thinkingLevel: settings.codexThinkingLevel
+                )
             case .preCallBrief, .fastCoach, .preemptor, .postCallSummary, .memoryConsolidation:
-                return ClaudeCLIBackend(cliPathOverride: settings.claudeCLIPath)
+                return ClaudeCLIBackend(
+                    cliPathOverride: settings.claudeCLIPath,
+                    speed: settings.claudeSpeed,
+                    thinkingLevel: settings.claudeThinkingLevel
+                )
             }
         }
     }

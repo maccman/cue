@@ -1,13 +1,87 @@
 import Foundation
 
+public struct CodexModelOption: Decodable, Identifiable, Sendable {
+    public let slug: String
+    public let displayName: String
+    fileprivate let visibility: String
+    private let serviceTiers: [ServiceTier]?
+    private let supportedReasoningLevels: [ReasoningLevel]?
+
+    private struct ServiceTier: Decodable, Sendable {
+        let id: String
+    }
+
+    private struct ReasoningLevel: Decodable, Sendable {
+        let effort: String
+    }
+
+    public var id: String { slug }
+    public var thinkingLevels: [CodexThinkingLevel] {
+        supportedReasoningLevels?.compactMap { CodexThinkingLevel(rawValue: $0.effort) } ?? []
+    }
+
+    public var supportsUltrafast: Bool {
+        // These models support Ultrafast even when the bundled catalog omits the tier.
+        slug == "gpt-6.2-sol" || slug == "gpt-6.2-astra"
+            || serviceTiers?.contains { $0.id == CodexSpeed.ultrafast.rawValue } == true
+    }
+}
+
 /// Runs OpenAI Codex CLI (`codex exec --json`) using the user's existing logged-in Codex subscription.
-/// Enforces `--sandbox read-only` during live calls and supports `--search` for live web lookup.
+/// Uses `--sandbox read-only` during live calls and can enable live web search.
 public final class CodexCLIBackend: AgentBackend, @unchecked Sendable {
+    private static let minimumStandardSpeedVersion = SemanticVersion(major: 0, minor: 131, patch: 0)
+    public static let standardSpeedUpgradeMessage =
+        "Standard speed requires Codex CLI \(minimumStandardSpeedVersion) or later."
+
     public let name = "Codex CLI"
     private let cliPathOverride: String
+    private let speed: CodexSpeed
+    private let thinkingLevel: CodexThinkingLevel
 
-    public init(cliPathOverride: String = "") {
+    public init(
+        cliPathOverride: String = "",
+        speed: CodexSpeed = .cliDefault,
+        thinkingLevel: CodexThinkingLevel = .cliDefault
+    ) {
         self.cliPathOverride = cliPathOverride
+        self.speed = speed
+        self.thinkingLevel = thinkingLevel
+    }
+
+    public static func supportsStandardSpeed(executable: String) async -> Bool? {
+        guard let output = try? await SubprocessRunner.run(
+            executable: executable,
+            arguments: ["--version"],
+            workingDirectory: FileManager.default.homeDirectoryForCurrentUser.path,
+            timeoutSeconds: 3,
+            onLine: { _ in }
+        ), output.exitCode == 0 else { return nil }
+
+        let prefix = "codex-cli "
+        guard let line = output.stdoutLines.first(where: { $0.hasPrefix(prefix) }),
+              let version = SemanticVersion(String(line.dropFirst(prefix.count))) else { return nil }
+        return version >= minimumStandardSpeedVersion
+    }
+
+    public static func availableModels(executable: String) async -> [CodexModelOption] {
+        struct Catalog: Decodable {
+            let models: [CodexModelOption]
+        }
+
+        guard let output = try? await SubprocessRunner.run(
+            executable: executable,
+            arguments: ["debug", "models"],
+            workingDirectory: FileManager.default.homeDirectoryForCurrentUser.path,
+            timeoutSeconds: 6,
+            onLine: { _ in }
+        ), output.exitCode == 0, !output.stdoutTruncated else { return [] }
+
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let data = Data(output.stdoutLines.joined(separator: "\n").utf8)
+        guard let catalog = try? decoder.decode(Catalog.self, from: data) else { return [] }
+        return catalog.models.filter { $0.visibility == "list" }
     }
 
     public func run(
@@ -26,13 +100,20 @@ public final class CodexCLIBackend: AgentBackend, @unchecked Sendable {
             args += ["--sandbox", "workspace-write"]
         }
 
-        if let model = request.model, !model.isEmpty {
+        if let model = request.model?.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty {
             args += ["-m", model]
         }
 
-        if request.allowTools && request.allowWebSearch {
-            args.append("--search")
+        if speed != .cliDefault {
+            args += ["-c", "service_tier=\"\(speed.rawValue)\""]
         }
+
+        if thinkingLevel != .cliDefault {
+            args += ["-c", "model_reasoning_effort=\"\(thinkingLevel.rawValue)\""]
+        }
+
+        let webSearchMode = request.allowTools && request.allowWebSearch ? "live" : "disabled"
+        args += ["-c", "web_search=\"\(webSearchMode)\""]
 
         let combinedPrompt: String
         if request.systemPrompt.isEmpty {
@@ -68,7 +149,7 @@ public final class CodexCLIBackend: AgentBackend, @unchecked Sendable {
             )
         }
 
-        let parsed = Self.parseCodexJSONL(output.stdoutLines)
+        let parsed = Self.parseRun(output.stdoutLines)
         let durationMs = Int(Date().timeIntervalSince(startedAt) * 1000)
 
         CueLogger.shared.info(
@@ -99,9 +180,27 @@ public final class CodexCLIBackend: AgentBackend, @unchecked Sendable {
             )
         }
 
-        if output.exitCode != 0 && parsed.finalText.isEmpty {
-            CueLogger.shared.error("codex", "[\(request.role.rawValue)] exit=\(output.exitCode) stderr=\(output.stderr.prefix(240))")
-            throw AgentBackendError.nonZeroExit(output.exitCode, output.stderr)
+        if parsed.turnFailed || (output.exitCode != 0 && !parsed.turnCompleted) {
+            let stderr = output.stderr
+            if speed == .standard && parsed.threadID == nil
+                && stderr.contains("Error loading config.toml")
+                && stderr.contains("unknown variant `default`")
+                && stderr.contains("`fast`") {
+                let message = Self.standardSpeedUpgradeMessage + " Update Codex CLI or choose CLI Default in Cue Settings."
+                CueLogger.shared.error("codex", "[\(request.role.rawValue)] \(message)")
+                throw AgentBackendError.nonZeroExit(output.exitCode, message)
+            }
+
+            let diagnostic = parsed.failureMessage ?? parsed.lastError ?? Self.stderrDiagnostic(stderr)
+            let normalized = diagnostic.lowercased()
+            if normalized.contains("401 unauthorized") || normalized.contains("missing bearer or basic authentication")
+                || normalized.contains("not logged in") {
+                let error = AgentBackendError.authenticationRequired("codex")
+                CueLogger.shared.error("codex", "[\(request.role.rawValue)] \(error.localizedDescription)")
+                throw error
+            }
+            CueLogger.shared.error("codex", "[\(request.role.rawValue)] exit=\(output.exitCode) \(diagnostic.prefix(400))")
+            throw AgentBackendError.nonZeroExit(output.exitCode, diagnostic)
         }
         guard !parsed.finalText.isEmpty else {
             throw AgentBackendError.emptyOutput
@@ -118,9 +217,22 @@ public final class CodexCLIBackend: AgentBackend, @unchecked Sendable {
 
     /// Parses `codex exec --json` JSONL events into final agent message text, thread ID, and tool activity.
     public static func parseCodexJSONL(_ lines: [String]) -> (finalText: String, threadID: String?, toolActivity: [String]) {
+        let parsed = parseRun(lines)
+        return (parsed.finalText, parsed.threadID, parsed.toolActivity)
+    }
+
+    private struct ParsedRun {
+        var finalText = ""
         var threadID: String?
-        var messages: [String] = []
-        var tools: [String] = []
+        var toolActivity: [String] = []
+        var lastError: String?
+        var failureMessage: String?
+        var turnFailed = false
+        var turnCompleted = false
+    }
+
+    private static func parseRun(_ lines: [String]) -> ParsedRun {
+        var parsed = ParsedRun()
 
         for line in lines {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -132,21 +244,36 @@ public final class CodexCLIBackend: AgentBackend, @unchecked Sendable {
             }
 
             if type == "thread.started", let tid = obj["thread_id"] as? String {
-                threadID = tid
+                parsed.threadID = tid
+            } else if type == "turn.completed" {
+                parsed.turnCompleted = true
+            } else if type == "turn.failed" {
+                parsed.turnFailed = true
+                parsed.failureMessage = (obj["error"] as? [String: Any])?["message"] as? String
+            } else if type == "error", let message = obj["message"] as? String {
+                parsed.lastError = message
             } else if type == "item.completed", let item = obj["item"] as? [String: Any] {
                 let itemType = item["type"] as? String ?? ""
                 if itemType == "agent_message", let text = item["text"] as? String, !text.isEmpty {
-                    messages.append(text)
+                    parsed.finalText = text
                 } else if itemType == "command_execution", let cmd = item["command"] as? String {
-                    tools.append("cmd: \(cmd.prefix(40))")
+                    parsed.toolActivity.append("cmd: \(cmd.prefix(40))")
+                } else if itemType == "web_search" {
+                    parsed.toolActivity.append("Web search")
                 } else if itemType == "mcp_tool_call", let tool = item["tool"] as? String {
-                    tools.append(tool)
+                    parsed.toolActivity.append(tool)
                 }
             }
         }
 
-        let finalText = (messages.last ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        return (finalText, threadID, tools)
+        parsed.finalText = parsed.finalText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return parsed
+    }
+
+    private static func stderrDiagnostic(_ stderr: String) -> String {
+        stderr.split(whereSeparator: \.isNewline)
+            .filter { !$0.hasPrefix("Reading additional input from stdin") }
+            .joined(separator: "\n")
     }
 
     private static func extractStatus(from line: String) -> String? {
@@ -154,11 +281,14 @@ public final class CodexCLIBackend: AgentBackend, @unchecked Sendable {
         guard trimmed.hasPrefix("{"),
               let data = trimmed.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              (obj["type"] as? String) == "item.started",
-              let item = obj["item"] as? [String: Any] else {
+              let type = obj["type"] as? String else {
             return nil
         }
 
+        if type == "error", let message = obj["message"] as? String, message.hasPrefix("Reconnecting...") {
+            return "Reconnecting to Codex…"
+        }
+        guard type == "item.started", let item = obj["item"] as? [String: Any] else { return nil }
         let itemType = item["type"] as? String ?? ""
         if itemType == "command_execution" {
             return "Searching local tools…"

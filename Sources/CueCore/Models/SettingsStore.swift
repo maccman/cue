@@ -91,9 +91,6 @@ public final class SettingsStore {
         var updated = settings
         updated.claudeCLIPath = defaults.claudeCLIPath
         updated.codexCLIPath = defaults.codexCLIPath
-        updated.claudeFastModel = defaults.claudeFastModel
-        updated.claudeDeepModel = defaults.claudeDeepModel
-        updated.codexModel = defaults.codexModel
         updated.useOnDeviceExtractor = defaults.useOnDeviceExtractor
         updated.logLLMPrompts = defaults.logLLMPrompts
         updated.coachIntervalSeconds = defaults.coachIntervalSeconds

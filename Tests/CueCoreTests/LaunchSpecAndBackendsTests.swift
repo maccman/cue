@@ -49,12 +49,220 @@ struct LaunchSpecAndBackendsTests {
         let lines = [
             #"{"type":"thread.started","thread_id":"thread-abc"}"#,
             #"{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"rg pricing docs/"}}"#,
+            #"{"type":"item.completed","item":{"id":"search_1","type":"web_search","query":"private query"}}"#,
             #"{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"{\"found\":true,\"title\":\"Pricing\",\"bullets\":[\"$49/mo\"],\"context_fact\":\"Standard tier is $49/mo\"}"}}"#
         ]
         let parsed = CodexCLIBackend.parseCodexJSONL(lines)
         #expect(parsed.threadID == "thread-abc")
-        #expect(parsed.toolActivity.count == 1)
+        #expect(parsed.toolActivity == ["cmd: rg pricing docs/", "Web search"])
         #expect(parsed.finalText.contains("$49/mo"))
+    }
+
+    @Test("Codex reports the terminal JSON error and rejects unfinished replies", arguments: [true, false])
+    func codexFailedTurn(authFailure: Bool) async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let executable = directory.appendingPathComponent("codex")
+        let failure = authFailure
+            ? "unexpected status 401 Unauthorized: Missing bearer or basic authentication in header"
+            : "Responses connection closed before completion"
+        let script = """
+        #!/bin/sh
+        printf '%s\\n' "$@" > arguments.txt
+        echo 'Reading additional input from stdin...' >&2
+        echo '{"type":"thread.started","thread_id":"thread-test"}'
+        echo '{"type":"item.completed","item":{"type":"agent_message","text":"Partial response"}}'
+        echo '{"type":"error","message":"Reconnecting... 1/5"}'
+        echo '{"type":"turn.failed","error":{"message":"\(failure)"}}'
+        exit 1
+        """
+        try script.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+
+        let backend = CodexCLIBackend(cliPathOverride: executable.path)
+        let request = AgentRunRequest(
+            role: .fastCoach,
+            prompt: "Coach",
+            systemPrompt: "",
+            allowTools: false,
+            workingDirectory: directory.path
+        )
+        do {
+            _ = try await backend.run(request)
+            Issue.record("Expected the failed turn to throw.")
+        } catch {
+            let diagnostic = error.localizedDescription
+            #expect(diagnostic.contains(authFailure ? "codex login" : failure))
+            #expect(!diagnostic.contains("Reading additional input"))
+        }
+        let arguments = try String(contentsOf: directory.appendingPathComponent("arguments.txt"), encoding: .utf8)
+        #expect(arguments.contains(#"web_search="disabled""#))
+    }
+
+    @Test(
+        "Codex and Hybrid pass the configured model, speed, and thinking level to Codex exec",
+        arguments: [AgentBackendChoice.codexOnly, .hybridClaudeCodex], CodexSpeed.allCases
+    )
+    @MainActor
+    func codexLaunchSettings(choice: AgentBackendChoice, speed: CodexSpeed) async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let executable = directory.appendingPathComponent("codex")
+        let script = #"""
+        #!/bin/sh
+        if [ "$1" = '--version' ]; then
+            echo 'codex-cli 0.131.0'
+            exit 0
+        fi
+        if [ "$1 $2" = 'debug models' ]; then
+            cat <<'JSON'
+        {"models":[
+            {"slug":"gpt-6.2-sol","display_name":"GPT-6.2 Sol","visibility":"list",
+             "service_tiers":[{"id":"priority"}],"supported_reasoning_levels":[{"effort":"low"},{"effort":"xhigh"}]},
+            {"slug":"gpt-6.2-astra","display_name":"GPT-6.2 Astra","visibility":"list",
+             "supported_reasoning_levels":[{"effort":"low"},{"effort":"ultra"},{"effort":"unknown"}]},
+            {"slug":"new-model","display_name":"New Model","visibility":"list","service_tiers":[{"id":"ultrafast"}]},
+            {"slug":"older-model","display_name":"Older Model","visibility":"list"},
+            {"slug":"hidden-model","display_name":"Hidden Model","visibility":"hide"}
+        ]}
+        JSON
+            exit 0
+        fi
+        printf '%s\n' "$@" > arguments.txt
+        echo '{"type":"item.completed","item":{"type":"agent_message","text":"Brief ready"}}'
+        """#
+        try script.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+
+        let suiteName = "com.cueapp.tests.codex-launch.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = SettingsStore(userDefaults: defaults)
+        store.settings.backendChoice = choice
+        store.settings.codexCLIPath = executable.path
+        let ultrafastModel = choice == .codexOnly ? "gpt-6.2-sol" : "gpt-6.2-astra"
+        let ultrafastThinking: CodexThinkingLevel = choice == .codexOnly ? .xhigh : .ultra
+        switch speed {
+        case .cliDefault:
+            store.settings.codexModel = " "
+        case .standard, .fast:
+            store.settings.codexModel = " test-model "
+        case .ultrafast:
+            store.settings.codexModel = ultrafastModel
+            store.settings.codexThinkingLevel = ultrafastThinking
+            let models = await CodexCLIBackend.availableModels(executable: executable.path)
+            #expect(models.map(\.slug) == ["gpt-6.2-sol", "gpt-6.2-astra", "new-model", "older-model"])
+            #expect(models.filter(\.supportsUltrafast).map(\.displayName) == ["GPT-6.2 Sol", "GPT-6.2 Astra", "New Model"])
+            #expect(models.map(\.thinkingLevels) == [[.low, .xhigh], [.low, .ultra], [], []])
+        }
+        store.settings.codexSpeed = speed
+
+        let orchestrator = CallOrchestrator(settingsStore: store)
+        let role: AgentRole = choice == .codexOnly ? .preCallBrief : .researchWorker
+        let backend = try #require(orchestrator.makeBackend(for: role, settings: store.settings) as? CodexCLIBackend)
+        let request = AgentRunRequest(
+            role: role,
+            prompt: "Brief",
+            systemPrompt: "",
+            allowTools: true,
+            allowWebSearch: true,
+            model: orchestrator.modelForRole(role, settings: store.settings),
+            workingDirectory: directory.path
+        )
+        let response = try await backend.run(request)
+        #expect(response.text == "Brief ready")
+
+        let arguments = try String(contentsOf: directory.appendingPathComponent("arguments.txt"), encoding: .utf8)
+        var expected = ["exec", "--json", "--skip-git-repo-check", "--sandbox", "read-only"]
+        switch speed {
+        case .cliDefault:
+            break
+        case .standard:
+            expected += ["-m", "test-model", "-c", #"service_tier="default""#]
+        case .fast:
+            expected += ["-m", "test-model", "-c", #"service_tier="fast""#]
+        case .ultrafast:
+            expected += ["-m", ultrafastModel, "-c", #"service_tier="ultrafast""#]
+            let effort = choice == .codexOnly ? "xhigh" : "ultra"
+            expected += ["-c", "model_reasoning_effort=\"\(effort)\""]
+        }
+        expected += ["-c", #"web_search="live""#, "Brief"]
+        #expect(arguments.split(separator: "\n").map(String.init) == expected)
+        #expect(await CodexCLIBackend.supportsStandardSpeed(executable: executable.path) == true)
+    }
+
+    @Test("Older Codex CLIs get an upgrade message for Standard speed")
+    func codexLegacyStandardSpeed() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let executable = directory.appendingPathComponent("codex")
+        let script = #"""
+        #!/bin/sh
+        if [ "$1" = '--version' ]; then
+            echo 'codex-cli 0.130.0'
+            exit 0
+        fi
+        echo 'Error loading config.toml: unknown variant `default`, expected `fast` or `flex`' >&2
+        exit 1
+        """#
+        try script.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+
+        #expect(await CodexCLIBackend.supportsStandardSpeed(executable: executable.path) == false)
+        let backend = CodexCLIBackend(cliPathOverride: executable.path, speed: .standard)
+        let request = AgentRunRequest(
+            role: .preCallBrief,
+            prompt: "Brief",
+            systemPrompt: "",
+            allowTools: true,
+            workingDirectory: directory.path
+        )
+        do {
+            _ = try await backend.run(request)
+            Issue.record("Expected the old CLI to reject Standard speed.")
+        } catch {
+            #expect(error.localizedDescription.contains(CodexCLIBackend.standardSpeedUpgradeMessage))
+        }
+    }
+
+    @Test("Claude speed and thinking choices apply to both launch formats", arguments: [false, true])
+    func claudeSettingsLaunchSpec(persistent: Bool) {
+        func spec(model: String, speed: ClaudeSpeed, thinking: ClaudeThinkingLevel) -> ClaudeCLILaunchSpec {
+            ClaudeCLIBackend.buildLaunchSpec(
+                persistent: persistent,
+                model: model,
+                effort: "low",
+                systemPrompt: "",
+                allowTools: false,
+                readOnly: true,
+                allowWebSearch: false,
+                disableThinking: true,
+                speed: speed,
+                thinkingLevel: thinking
+            )
+        }
+
+        let fast = spec(model: "claude-opus-5-5", speed: .fast, thinking: .xhigh)
+        #expect(fast.arguments.contains(#"{"alwaysThinkingEnabled":true,"fastMode":true}"#))
+        #expect(fast.arguments.contains("xhigh"))
+        #expect(fast.environmentOverrides["CLAUDE_CODE_EFFORT_LEVEL"] == "xhigh")
+        #expect(fast.environmentOverrides["MAX_THINKING_TOKENS"] == nil)
+
+        let standard = spec(model: "opus", speed: .standard, thinking: .cliDefault)
+        #expect(standard.arguments.contains(#"{"fastMode":false}"#))
+        #expect(!standard.arguments.contains("--effort"))
+        #expect(standard.environmentOverrides["MAX_THINKING_TOKENS"] == nil)
+
+        let haiku = spec(model: "claude-haiku-4-5", speed: .fast, thinking: .xhigh)
+        #expect(haiku.arguments.contains(#"{"alwaysThinkingEnabled":false,"fastMode":false}"#))
+        #expect(haiku.arguments.contains("low"))
+        #expect(haiku.environmentOverrides["MAX_THINKING_TOKENS"] == "0")
     }
 
     @Test("ClaudeCLIBackend.buildLaunchSpec configures fast no-tools coach/preemptor, MCP-preserving worker, strict no-MCP worker, and post-call sync")

@@ -18,6 +18,8 @@ public actor ClaudePersistentSession {
     private let includeMCPServers: Bool
     private let includeCloudMCPServers: Bool
     private let includeUserSkills: Bool
+    private let speed: ClaudeSpeed
+    private let thinkingLevel: ClaudeThinkingLevel
 
     private var process: Process?
     private var activeProcessID: UUID?
@@ -57,7 +59,9 @@ public actor ClaudePersistentSession {
         disableThinking: Bool? = nil,
         includeMCPServers: Bool = true,
         includeCloudMCPServers: Bool = true,
-        includeUserSkills: Bool = true
+        includeUserSkills: Bool = true,
+        speed: ClaudeSpeed = .cliDefault,
+        thinkingLevel: ClaudeThinkingLevel = .cueDefault
     ) {
         self.cliPathOverride = cliPathOverride
         self.systemPrompt = systemPrompt
@@ -73,6 +77,8 @@ public actor ClaudePersistentSession {
         self.includeMCPServers = includeMCPServers
         self.includeCloudMCPServers = includeCloudMCPServers
         self.includeUserSkills = includeUserSkills
+        self.speed = speed
+        self.thinkingLevel = thinkingLevel
     }
 
     public func isCurrentlyBusy() -> Bool {
@@ -163,7 +169,9 @@ public actor ClaudePersistentSession {
             disableThinking: disableThinking,
             includeMCPServers: includeMCPServers,
             includeCloudMCPServers: includeCloudMCPServers,
-            includeUserSkills: includeUserSkills
+            includeUserSkills: includeUserSkills,
+            speed: speed,
+            thinkingLevel: thinkingLevel
         )
 
         let proc = Process()

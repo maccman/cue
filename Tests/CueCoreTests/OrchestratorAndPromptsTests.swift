@@ -325,6 +325,7 @@ struct OrchestratorAndPromptsTests {
         settings.backendChoice = .codexOnly
         settings.codexCLIPath = "/usr/bin/true"
         settings.useOnDeviceExtractor = false
+        settings.memoryEnabled = false
         settings.customVocabulary = "Acme Corp, Priya Nair\nSOC 2, acme corp"
         settings.exportDirectory = tmpExportDir
         store.settings = settings

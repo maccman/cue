@@ -7,9 +7,17 @@ import Foundation
 public final class ClaudeCLIBackend: AgentBackend, @unchecked Sendable {
     public let name = "Claude Code"
     private let cliPathOverride: String
+    private let speed: ClaudeSpeed
+    private let thinkingLevel: ClaudeThinkingLevel
 
-    public init(cliPathOverride: String = "") {
+    public init(
+        cliPathOverride: String = "",
+        speed: ClaudeSpeed = .cliDefault,
+        thinkingLevel: ClaudeThinkingLevel = .cueDefault
+    ) {
         self.cliPathOverride = cliPathOverride
+        self.speed = speed
+        self.thinkingLevel = thinkingLevel
     }
 
     public func run(
@@ -33,7 +41,9 @@ public final class ClaudeCLIBackend: AgentBackend, @unchecked Sendable {
             disableThinking: request.disableThinking,
             includeMCPServers: request.includeMCPServers,
             includeCloudMCPServers: request.includeCloudMCPServers,
-            includeUserSkills: request.includeUserSkills
+            includeUserSkills: request.includeUserSkills,
+            speed: speed,
+            thinkingLevel: thinkingLevel
         )
 
         let startedAt = Date()
