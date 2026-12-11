@@ -140,9 +140,11 @@ extension CallOrchestrator {
                 includeUserSkills: true
             )
 
+            let authRevision = self.authErrorRevision
             do {
                 let response = try await backend.run(req, onStatus: nil)
                 guard self.sessionGeneration == expectedGeneration, self.state == .active, !Task.isCancelled else { return }
+                self.clearAuthErrorIfRecovered(startedAtRevision: authRevision)
                 guard let parsed = PromptTemplates.decodeJSON(DossierOutput.self, from: response.text) else {
                     return
                 }
@@ -234,6 +236,9 @@ extension CallOrchestrator {
                     ))
                 }
             } catch {
+                if self.sessionGeneration == expectedGeneration, self.state == .active, !Task.isCancelled {
+                    self.handleBackendError(error, source: "brief")
+                }
                 // Non-fatal if calendar/notes have no match
             }
         }

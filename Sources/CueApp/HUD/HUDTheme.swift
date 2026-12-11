@@ -256,6 +256,8 @@ struct SystemReadinessSnapshot: Equatable, Sendable {
     let claudePath: String?
     let codexPath: String?
     let missingSpeechModelName: String?
+    let claudeAuthenticated: Bool?
+    let claudeLoginCommand: String
 
     init(
         microphone: ReadinessStatus,
@@ -263,7 +265,9 @@ struct SystemReadinessSnapshot: Equatable, Sendable {
         calendar: ReadinessStatus = .pending,
         claudePath: String?,
         codexPath: String?,
-        missingSpeechModelName: String? = nil
+        missingSpeechModelName: String? = nil,
+        claudeAuthenticated: Bool? = nil,
+        claudeLoginCommand: String = "claude auth login"
     ) {
         self.microphone = microphone
         self.speechRecognition = speechRecognition
@@ -271,6 +275,21 @@ struct SystemReadinessSnapshot: Equatable, Sendable {
         self.claudePath = claudePath
         self.codexPath = codexPath
         self.missingSpeechModelName = missingSpeechModelName
+        self.claudeAuthenticated = claudeAuthenticated
+        self.claudeLoginCommand = claudeLoginCommand
+    }
+
+    func withClaudeAuthenticated(_ authenticated: Bool?) -> SystemReadinessSnapshot {
+        SystemReadinessSnapshot(
+            microphone: microphone,
+            speechRecognition: speechRecognition,
+            calendar: calendar,
+            claudePath: claudePath,
+            codexPath: codexPath,
+            missingSpeechModelName: missingSpeechModelName,
+            claudeAuthenticated: authenticated,
+            claudeLoginCommand: claudeLoginCommand
+        )
     }
 
     var hasAnyCLI: Bool {
@@ -294,6 +313,10 @@ struct SystemReadinessSnapshot: Equatable, Sendable {
         case .hybridClaudeCodex:
             return claudePath == nil && codexPath == nil
         }
+    }
+
+    func isClaudeAuthMissing(for choice: AgentBackendChoice) -> Bool {
+        choice != .codexOnly && claudePath != nil && claudeAuthenticated == false
     }
 
     var privacySettingsURL: URL? {
@@ -348,6 +371,10 @@ struct SystemReadinessSnapshot: Equatable, Sendable {
 
         let claude = CLIEnvironment.resolveExecutable(named: "claude", overridePath: settings.claudeCLIPath)
         let codex = CLIEnvironment.resolveExecutable(named: "codex", overridePath: settings.codexCLIPath)
+        let claudeLoginCommand = ClaudeCLIBackend.loginCommand(
+            resolvedExecutable: claude ?? "claude",
+            cliPathOverride: settings.claudeCLIPath
+        )
 
         return SystemReadinessSnapshot(
             microphone: micStatus,
@@ -355,7 +382,8 @@ struct SystemReadinessSnapshot: Equatable, Sendable {
             calendar: calendarStatus,
             claudePath: claude,
             codexPath: codex,
-            missingSpeechModelName: missingSpeechModelName
+            missingSpeechModelName: missingSpeechModelName,
+            claudeLoginCommand: claudeLoginCommand
         )
     }
 

@@ -25,6 +25,7 @@ struct HUDView: View {
         claudePath: nil,
         codexPath: nil
     )
+    @State private var claudeAuthCheckTask: Task<Void, Never>?
     @FocusState private var isAskFocused: Bool
 
     private var hasManualQuery: Bool {
@@ -246,6 +247,10 @@ struct HUDView: View {
         .onAppear {
             refreshReadiness()
         }
+        .onDisappear {
+            claudeAuthCheckTask?.cancel()
+            claudeAuthCheckTask = nil
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             refreshReadiness()
         }
@@ -342,7 +347,24 @@ struct HUDView: View {
     }
 
     private func refreshReadiness() {
-        readiness = SystemReadinessSnapshot.evaluate(settings: settingsStore.settings)
+        let previous = readiness
+        let evaluated = SystemReadinessSnapshot.evaluate(settings: settingsStore.settings)
+        let preservedAuth = previous.claudePath == evaluated.claudePath ? previous.claudeAuthenticated : nil
+        readiness = evaluated.withClaudeAuthenticated(preservedAuth)
+
+        claudeAuthCheckTask?.cancel()
+        guard settingsStore.settings.backendChoice != .codexOnly,
+              let claudePath = evaluated.claudePath else {
+            claudeAuthCheckTask = nil
+            return
+        }
+        claudeAuthCheckTask = Task {
+            let authenticated = await ClaudeCLIBackend.isAuthenticated(executable: claudePath)
+            guard !Task.isCancelled else { return }
+            if readiness.claudePath == claudePath {
+                readiness = readiness.withClaudeAuthenticated(authenticated)
+            }
+        }
     }
 
     private func openMemoryFolder() {

@@ -218,6 +218,8 @@ extension CallOrchestrator {
                 includeUserSkills: true
             )
 
+            let expectedGeneration = self.sessionGeneration
+            let authRevision = self.authErrorRevision
             let started = Date()
             do {
                 let rawResponseText: String
@@ -254,7 +256,8 @@ extension CallOrchestrator {
                 }
 
                 let workerWallMs = Int(Date().timeIntervalSince(started) * 1000)
-                guard self.state == .active, !Task.isCancelled else { return }
+                guard self.sessionGeneration == expectedGeneration, self.state == .active, !Task.isCancelled else { return }
+                self.clearAuthErrorIfRecovered(startedAtRevision: authRevision)
 
                 if let parsed = PromptTemplates.decodeJSON(ResearchWorkerOutput.self, from: rawResponseText) {
                     if parsed.found {
@@ -349,6 +352,9 @@ extension CallOrchestrator {
                 }
             } catch {
                 CueLogger.shared.warn("research", "Worker failed (allowing retry): \(query) | \(error.localizedDescription)")
+                if self.sessionGeneration == expectedGeneration, self.state == .active, !Task.isCancelled {
+                    self.handleBackendError(error, source: "research")
+                }
                 await self.contextStore.unregisterResearchQuery(query)
                 await self.contextStore.markQueryFinished(id: workerID)
                 self.finishWorker(
