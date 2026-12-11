@@ -257,6 +257,7 @@ struct SystemReadinessSnapshot: Equatable, Sendable {
     let codexPath: String?
     let missingSpeechModelName: String?
     let claudeAuthenticated: Bool?
+    let claudeLoginCommand: String
 
     init(
         microphone: ReadinessStatus,
@@ -265,7 +266,8 @@ struct SystemReadinessSnapshot: Equatable, Sendable {
         claudePath: String?,
         codexPath: String?,
         missingSpeechModelName: String? = nil,
-        claudeAuthenticated: Bool? = nil
+        claudeAuthenticated: Bool? = nil,
+        claudeLoginCommand: String = "claude auth login"
     ) {
         self.microphone = microphone
         self.speechRecognition = speechRecognition
@@ -274,6 +276,7 @@ struct SystemReadinessSnapshot: Equatable, Sendable {
         self.codexPath = codexPath
         self.missingSpeechModelName = missingSpeechModelName
         self.claudeAuthenticated = claudeAuthenticated
+        self.claudeLoginCommand = claudeLoginCommand
     }
 
     func withClaudeAuthenticated(_ authenticated: Bool?) -> SystemReadinessSnapshot {
@@ -284,7 +287,8 @@ struct SystemReadinessSnapshot: Equatable, Sendable {
             claudePath: claudePath,
             codexPath: codexPath,
             missingSpeechModelName: missingSpeechModelName,
-            claudeAuthenticated: authenticated
+            claudeAuthenticated: authenticated,
+            claudeLoginCommand: claudeLoginCommand
         )
     }
 
@@ -367,6 +371,10 @@ struct SystemReadinessSnapshot: Equatable, Sendable {
 
         let claude = CLIEnvironment.resolveExecutable(named: "claude", overridePath: settings.claudeCLIPath)
         let codex = CLIEnvironment.resolveExecutable(named: "codex", overridePath: settings.codexCLIPath)
+        let claudeLoginCommand = ClaudeCLIBackend.loginCommand(
+            resolvedExecutable: claude ?? "claude",
+            cliPathOverride: settings.claudeCLIPath
+        )
 
         return SystemReadinessSnapshot(
             microphone: micStatus,
@@ -374,7 +382,8 @@ struct SystemReadinessSnapshot: Equatable, Sendable {
             calendar: calendarStatus,
             claudePath: claude,
             codexPath: codex,
-            missingSpeechModelName: missingSpeechModelName
+            missingSpeechModelName: missingSpeechModelName,
+            claudeLoginCommand: claudeLoginCommand
         )
     }
 

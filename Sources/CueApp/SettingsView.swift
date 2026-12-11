@@ -261,7 +261,7 @@ struct SettingsView: View {
         if let claudePath = readiness.claudePath {
             if readiness.claudeAuthenticated == false {
                 status = required ? .needsAttention : .pending
-                helpText = "Claude CLI is signed out — run 'claude auth login' in Terminal"
+                helpText = "Claude CLI is signed out — run '\(readiness.claudeLoginCommand)' in Terminal"
             } else {
                 status = .ready
                 helpText = claudePath

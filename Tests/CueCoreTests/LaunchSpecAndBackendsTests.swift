@@ -448,11 +448,12 @@ struct LaunchSpecAndBackendsTests {
             #expect(error.localizedDescription.contains("Claude authentication failed"))
         }
 
-        // 2. Non-auth is_error=true result must throw nonZeroExit rather than returning error text as JSON.
+        // 2. Non-auth is_error=true result with exit 0 throws resultError (even if stderr has an unrelated MCP 401).
         let genericErrScript = directory.appendingPathComponent("claude-generic-err")
         try """
         #!/bin/sh
-        echo '{"type":"result","subtype":"error","is_error":true,"result":"Internal server error"}'
+        echo 'MCP server warning: 401 Unauthorized' >&2
+        echo '{"type":"result","subtype":"error","is_error":true,"result":"Rate limit exceeded"}'
         exit 0
         """.write(to: genericErrScript, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: genericErrScript.path)
@@ -460,14 +461,27 @@ struct LaunchSpecAndBackendsTests {
         let genericBackend = ClaudeCLIBackend(cliPathOverride: genericErrScript.path)
         do {
             _ = try await genericBackend.run(req)
-            Issue.record("Expected nonZeroExit error on is_error=true.")
+            Issue.record("Expected resultError on is_error=true with exit 0.")
         } catch let error as AgentBackendError {
-            guard case .nonZeroExit(_, let detail) = error else {
-                Issue.record("Expected nonZeroExit, got \(error)")
+            guard case .resultError(let detail) = error else {
+                Issue.record("Expected resultError, got \(error)")
                 return
             }
-            #expect(detail.contains("Internal server error"))
+            #expect(detail.contains("Rate limit exceeded"))
         }
+
+        // 3. Valid terminal result (is_error=false) is preserved even if a CLI wrapper exits nonzero on cleanup.
+        let wrapperExitScript = directory.appendingPathComponent("claude-wrapper-exit")
+        try """
+        #!/bin/sh
+        echo '{"type":"result","subtype":"success","is_error":false,"result":"{\\"meetingTitle\\":\\"Sync\\"}"}'
+        exit 1
+        """.write(to: wrapperExitScript, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: wrapperExitScript.path)
+
+        let wrapperBackend = ClaudeCLIBackend(cliPathOverride: wrapperExitScript.path)
+        let wrapperResponse = try await wrapperBackend.run(req)
+        #expect(wrapperResponse.text == #"{"meetingTitle":"Sync"}"#)
     }
 
     @Test("ClaudeCLIBackend.isAuthenticated parses auth status JSON safely")
@@ -514,14 +528,14 @@ struct LaunchSpecAndBackendsTests {
 
         let markerFile = directory.appendingPathComponent("authenticated")
         let script = directory.appendingPathComponent("claude-persistent-mock")
-        // First run (no marker): emit is_error auth failure; second run (marker exists): emit valid response.
+        // First run (no marker): emit is_error auth failure inside `errors` (omitting `result`); second run: valid response.
         try """
         #!/bin/sh
         while IFS= read -r line; do
           if [ -f "\(markerFile.path)" ]; then
             echo '{"type":"result","subtype":"success","is_error":false,"result":"{\\"should_speak\\":false}"}'
           else
-            echo '{"type":"result","subtype":"success","is_error":true,"result":"Failed to authenticate: OAuth session expired and could not be refreshed"}'
+            echo '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["Failed to authenticate: OAuth session expired and could not be refreshed"]}'
           fi
         done
         """.write(to: script, atomically: true, encoding: .utf8)

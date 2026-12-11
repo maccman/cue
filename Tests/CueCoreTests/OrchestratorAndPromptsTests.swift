@@ -2921,7 +2921,9 @@ struct OrchestratorAndPromptsTests {
         orchestrator.handleBackendError(AgentBackendError.timedOut(20), source: "coach")
         #expect(orchestrator.errorMessage == nil)
 
-        // Auth error sets errorMessage immediately.
+        let preFailureRevision = orchestrator.authErrorRevision
+
+        // Auth error sets errorMessage immediately and advances authErrorRevision.
         let authErr = AgentBackendError.authenticationRequired(
             provider: "Claude",
             loginCommand: "claude auth login"
@@ -2929,15 +2931,22 @@ struct OrchestratorAndPromptsTests {
         orchestrator.handleBackendError(authErr, source: "prewarm")
         #expect(orchestrator.errorMessage?.contains("Claude authentication failed") == true)
         #expect(orchestrator.errorMessage?.contains("claude auth login") == true)
+        #expect(orchestrator.authErrorRevision != preFailureRevision)
 
-        // Recovery clears the auth banner once a subsequent turn succeeds.
-        orchestrator.clearAuthErrorIfRecovered()
+        // An overlapping turn started BEFORE the auth failure must NOT clear the newly displayed banner.
+        orchestrator.clearAuthErrorIfRecovered(startedAtRevision: preFailureRevision)
+        #expect(orchestrator.errorMessage?.contains("Claude authentication failed") == true)
+
+        // A turn started AFTER the auth failure succeeds and clears the auth banner.
+        let postFailureRevision = orchestrator.authErrorRevision
+        orchestrator.clearAuthErrorIfRecovered(startedAtRevision: postFailureRevision)
         #expect(orchestrator.errorMessage == nil)
 
         // If a different (non-auth) error replaced errorMessage, recovery does not wipe it.
         orchestrator.handleBackendError(authErr, source: "coach")
+        let latestRevision = orchestrator.authErrorRevision
         orchestrator.errorMessage = "Audio capture failed"
-        orchestrator.clearAuthErrorIfRecovered()
+        orchestrator.clearAuthErrorIfRecovered(startedAtRevision: latestRevision)
         #expect(orchestrator.errorMessage == "Audio capture failed")
     }
 }

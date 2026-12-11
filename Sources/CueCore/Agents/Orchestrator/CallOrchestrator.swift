@@ -112,6 +112,7 @@ public final class CallOrchestrator {
     @ObservationIgnored internal var preemptorCardUpdateState: [UUID: (lastUpdatedAt: Date, updateCount: Int)] = [:]
     @ObservationIgnored internal var activeExportPath: String?
     @ObservationIgnored private var activeAuthErrorMessage: String?
+    @ObservationIgnored internal var authErrorRevision: UInt64 = 0
     @ObservationIgnored internal var testAudioStreamsProvider: (() async throws -> DualAudioStreams)?
     @ObservationIgnored internal var pendingStartupUpdates: [TranscriptionUpdate] = []
     @ObservationIgnored internal var pendingGraceSegments: [TranscriptSegment] = []
@@ -767,27 +768,36 @@ public final class CallOrchestrator {
         let expectedGeneration = sessionGeneration
         prewarmTask?.cancel()
         prewarmTask = Task { [weak self] in
-            if enableTier0 {
-                await extractor.prewarm()
-            }
-            async let coachError: Error? = {
+            await withTaskGroup(of: Void.self) { group in
+                if enableTier0 {
+                    group.addTask {
+                        await extractor.prewarm()
+                    }
+                }
                 if let coachSession {
-                    return await coachSession.prewarm()
+                    group.addTask { [weak self] in
+                        let err = await coachSession.prewarm()
+                        guard let err else { return }
+                        await MainActor.run {
+                            guard let self, self.sessionGeneration == expectedGeneration, self.state == .active, !Task.isCancelled else {
+                                return
+                            }
+                            self.handleBackendError(err, source: "prewarm")
+                        }
+                    }
                 }
-                return nil
-            }()
-            async let researchError: Error? = {
                 if let researchSession {
-                    return await researchSession.prewarm()
+                    group.addTask { [weak self] in
+                        let err = await researchSession.prewarm()
+                        guard let err else { return }
+                        await MainActor.run {
+                            guard let self, self.sessionGeneration == expectedGeneration, self.state == .active, !Task.isCancelled else {
+                                return
+                            }
+                            self.handleBackendError(err, source: "prewarm")
+                        }
+                    }
                 }
-                return nil
-            }()
-            let (cErr, rErr) = await (coachError, researchError)
-            guard let self, self.sessionGeneration == expectedGeneration, self.state == .active, !Task.isCancelled else {
-                return
-            }
-            for err in [cErr, rErr].compactMap({ $0 }) {
-                self.handleBackendError(err, source: "prewarm")
             }
         }
     }
@@ -795,13 +805,15 @@ public final class CallOrchestrator {
     internal func handleBackendError(_ error: Error, source: String) {
         if case .authenticationRequired = error as? AgentBackendError {
             let message = error.localizedDescription
+            authErrorRevision &+= 1
             activeAuthErrorMessage = message
             errorMessage = message
             CueLogger.shared.error(source, message)
         }
     }
 
-    internal func clearAuthErrorIfRecovered() {
+    internal func clearAuthErrorIfRecovered(startedAtRevision: UInt64) {
+        guard startedAtRevision == authErrorRevision else { return }
         if let authMsg = activeAuthErrorMessage, errorMessage == authMsg {
             errorMessage = nil
         }

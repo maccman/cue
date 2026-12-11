@@ -167,7 +167,7 @@ struct HUDIdleView: View {
                     readinessLine(missingCLIMessage)
                 }
                 if claudeAuthMissing {
-                    readinessLine("Claude CLI is signed out. Run `claude auth login` in Terminal.")
+                    readinessLine("Claude CLI is signed out. Run `\(readiness.claudeLoginCommand)` in Terminal.")
                 }
             }
 
@@ -184,7 +184,7 @@ struct HUDIdleView: View {
                     Button("Copy Login Command") {
                         let pasteboard = NSPasteboard.general
                         pasteboard.clearContents()
-                        pasteboard.setString("claude auth login", forType: .string)
+                        pasteboard.setString(readiness.claudeLoginCommand, forType: .string)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)

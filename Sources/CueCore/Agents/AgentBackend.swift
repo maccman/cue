@@ -166,6 +166,7 @@ public enum AgentBackendError: LocalizedError, Sendable {
     case cliNotFound(String)
     case authenticationRequired(provider: String, loginCommand: String)
     case processLaunchFailed(String)
+    case resultError(String)
     case nonZeroExit(Int32, String)
     case timedOut(Double)
     case emptyOutput
@@ -178,6 +179,14 @@ public enum AgentBackendError: LocalizedError, Sendable {
             return "\(provider) authentication failed. Run `\(loginCommand)` in Terminal or check the credentials for your configured provider."
         case .processLaunchFailed(let detail):
             return "Failed to launch CLI process: \(detail)"
+        case .resultError(let detail):
+            let trimmed = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                return "Agent returned an error result. Verify your CLI session and try again."
+            }
+            let maxLen = 400
+            let preview = trimmed.count > maxLen ? "\(trimmed.prefix(maxLen))…" : trimmed
+            return "Agent returned an error: \(preview)"
         case .nonZeroExit(let code, let stderr):
             let trimmed = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else {

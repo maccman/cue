@@ -52,9 +52,10 @@ extension CallOrchestrator {
                 includeCloudMCPServers: false,
                 includeUserSkills: false
             )
+            let authRevision = authErrorRevision
             do {
                 let resp = try await backend.run(req, onStatus: nil)
-                clearAuthErrorIfRecovered()
+                clearAuthErrorIfRecovered(startedAtRevision: authRevision)
                 if let parsed = PromptTemplates.decodeJSON(PostCallSummaryOutput.self, from: resp.text) {
                     summaryTitle = parsed.title
                     summaryText = parsed.summary
@@ -62,7 +63,9 @@ extension CallOrchestrator {
                     actions = parsed.actionItems ?? []
                 }
             } catch {
-                handleBackendError(error, source: "postCallSummary")
+                if !Task.isCancelled {
+                    handleBackendError(error, source: "postCallSummary")
+                }
                 CueLogger.shared.warn("postcall", "Post-call summary failed: \(error.localizedDescription)")
             }
         }

@@ -373,6 +373,8 @@ extension CallOrchestrator {
 
         // TIER 1: Warm Persistent Fast Coach / Answerer (~0.9-1.5s on claude-haiku-4-5)
         isCoachingTurnActive = true
+        let expectedGeneration = sessionGeneration
+        let authRevision = authErrorRevision
         let turnStart = Date()
         do {
             let singleChannelRoomAudio = await contextStore.isSingleChannelMicOnly()
@@ -440,8 +442,8 @@ extension CallOrchestrator {
                 forceCoachContextReseed = false
             }
 
-            guard state == .active, !Task.isCancelled else { return }
-            clearAuthErrorIfRecovered()
+            guard sessionGeneration == expectedGeneration, state == .active, !Task.isCancelled else { return }
+            clearAuthErrorIfRecovered(startedAtRevision: authRevision)
 
             let elapsedMs = Int(Date().timeIntervalSince(turnStart) * 1000)
             guard let parsed = PromptTemplates.decodeJSON(CoachTurnOutput.self, from: rawText) else {
@@ -511,7 +513,7 @@ extension CallOrchestrator {
             }
         } catch {
             // Roll back transcript cursor on transient error so speech isn't silently lost
-            if state == .active {
+            if sessionGeneration == expectedGeneration, state == .active, !Task.isCancelled {
                 await contextStore.rollbackTranscriptCursor(to: previousCursor)
                 handleBackendError(error, source: "coach")
             }
@@ -620,10 +622,12 @@ extension CallOrchestrator {
             includeUserSkills: false
         )
 
+        let expectedGeneration = sessionGeneration
+        let authRevision = authErrorRevision
         do {
             let response = try await backend.run(req, onStatus: nil)
-            guard state == .active, !Task.isCancelled else { return }
-            clearAuthErrorIfRecovered()
+            guard sessionGeneration == expectedGeneration, state == .active, !Task.isCancelled else { return }
+            clearAuthErrorIfRecovered(startedAtRevision: authRevision)
             guard let parsed = PromptTemplates.decodeJSON(PreemptorOutput.self, from: response.text) else {
                 return
             }
@@ -650,7 +654,7 @@ extension CallOrchestrator {
                 )
             }
         } catch {
-            if state == .active {
+            if sessionGeneration == expectedGeneration, state == .active, !Task.isCancelled {
                 handleBackendError(error, source: "preemptor")
             }
         }

@@ -32,11 +32,43 @@ enum ClaudeStreamParser {
         return texts
     }
 
+    /// Extracts structured error diagnostics from a terminal `"result"` JSON object,
+    /// preferring explicit `result` text, then `errors` array entries, then optional stderr fallback.
+    static func extractResultErrorDetail(
+        from object: [String: Any],
+        stderrFallback: String = ""
+    ) -> String {
+        if let res = object["result"] as? String {
+            let trimmed = res.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        if let errors = object["errors"] as? [String] {
+            let joined = errors
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: "; ")
+            if !joined.isEmpty {
+                return joined
+            }
+        }
+        return stderrFallback.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     /// Parses Claude Code `stream-json` NDJSON lines into final assistant text, session ID, tool trace,
-    /// speed/token telemetry, and whether the terminal `result` event signaled an error (`is_error: true`).
+    /// speed/token telemetry, whether a terminal `result` event arrived, and structured error details.
     static func parseStreamJSONResult(
         _ lines: [String]
-    ) -> (finalText: String, sessionID: String?, toolActivity: [String], telemetry: AgentTelemetry, isError: Bool) {
+    ) -> (
+        finalText: String,
+        sessionID: String?,
+        toolActivity: [String],
+        telemetry: AgentTelemetry,
+        hasTerminalResult: Bool,
+        isError: Bool,
+        errorDetail: String?
+    ) {
         var resultText: String?
         var assistantTexts: [String] = []
         var sessionID: String?
@@ -52,7 +84,9 @@ enum ClaudeStreamParser {
         var permissionDenials: [String] = []
         var modelName: String?
         var resultSubtype: String?
+        var hasTerminalResult = false
         var isError = false
+        var errorDetail: String?
 
         for line in lines {
             guard let (obj, type) = decodeJSONLine(line) else {
@@ -65,8 +99,14 @@ enum ClaudeStreamParser {
 
             switch type {
             case "result":
-                if (obj["is_error"] as? Bool) == true {
+                hasTerminalResult = true
+                let lineIsError = (obj["is_error"] as? Bool) == true
+                if lineIsError {
                     isError = true
+                    let detail = extractResultErrorDetail(from: obj)
+                    if !detail.isEmpty {
+                        errorDetail = detail
+                    }
                 }
                 if let sub = obj["subtype"] as? String, !sub.isEmpty {
                     resultSubtype = sub
@@ -141,7 +181,7 @@ enum ClaudeStreamParser {
             modelName: modelName,
             resultSubtype: resultSubtype
         )
-        return (finalText, sessionID, tools, telemetry, isError)
+        return (finalText, sessionID, tools, telemetry, hasTerminalResult, isError, errorDetail)
     }
 
     static func parseStreamJSONLines(
@@ -267,6 +307,11 @@ final class BoundedStderrTailBuffer: @unchecked Sendable {
 }
 
 extension ClaudeCLIBackend {
+    /// Formats the shell-safe `claude auth login` command for the resolved executable and optional override.
+    public static func loginCommand(resolvedExecutable: String, cliPathOverride: String) -> String {
+        ClaudeStreamParser.loginCommand(resolvedExecutable: resolvedExecutable, cliPathOverride: cliPathOverride)
+    }
+
     /// Parses Claude Code `stream-json` NDJSON lines into final assistant text, session ID, tool trace, and rich speed telemetry.
     public static func parseStreamJSONLines(
         _ lines: [String]

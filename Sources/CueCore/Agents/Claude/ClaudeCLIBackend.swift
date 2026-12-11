@@ -155,25 +155,47 @@ public final class ClaudeCLIBackend: AgentBackend, @unchecked Sendable {
             )
         }
 
-        let diagnostic = parsed.finalText.isEmpty ? output.stderr : parsed.finalText
-        if parsed.isError || output.exitCode != 0 {
-            if ClaudeStreamParser.isAuthenticationError(diagnostic)
-                || ClaudeStreamParser.isAuthenticationError(output.stderr) {
-                let error = AgentBackendError.authenticationRequired(
-                    provider: "Claude",
-                    loginCommand: ClaudeStreamParser.loginCommand(
-                        resolvedExecutable: executable,
-                        cliPathOverride: cliPathOverride
-                    )
-                )
-                CueLogger.shared.error("claude", "[\(request.role.rawValue)] \(error.localizedDescription)")
-                throw error
+        let structuredDiagnostic = parsed.errorDetail ?? (parsed.isError ? parsed.finalText : "")
+        let isAuthFailure: Bool = {
+            if !structuredDiagnostic.isEmpty {
+                return ClaudeStreamParser.isAuthenticationError(structuredDiagnostic)
             }
+            if parsed.isError || (output.exitCode != 0 && !parsed.hasTerminalResult) {
+                return ClaudeStreamParser.isAuthenticationError(output.stderr)
+            }
+            return false
+        }()
+
+        if isAuthFailure {
+            let error = AgentBackendError.authenticationRequired(
+                provider: "Claude",
+                loginCommand: Self.loginCommand(
+                    resolvedExecutable: executable,
+                    cliPathOverride: cliPathOverride
+                )
+            )
+            CueLogger.shared.error("claude", "[\(request.role.rawValue)] \(error.localizedDescription)")
+            throw error
+        }
+
+        if parsed.isError {
+            let detail = structuredDiagnostic.isEmpty ? output.stderr : structuredDiagnostic
             CueLogger.shared.error(
                 "claude",
-                "[\(request.role.rawValue)] exit=\(output.exitCode) isError=\(parsed.isError) \(diagnostic.prefix(240))"
+                "[\(request.role.rawValue)] result error (exit=\(output.exitCode)): \(detail.prefix(240))"
             )
-            throw AgentBackendError.nonZeroExit(output.exitCode, diagnostic)
+            if output.exitCode != 0 {
+                throw AgentBackendError.nonZeroExit(output.exitCode, detail)
+            }
+            throw AgentBackendError.resultError(detail)
+        }
+
+        // Preserve valid terminal results when a wrapper exits nonzero during cleanup after emitting
+        // a non-error terminal result; otherwise fail on nonzero exit with no usable terminal result.
+        if output.exitCode != 0 && (!parsed.hasTerminalResult || parsed.finalText.isEmpty) {
+            let detail = parsed.finalText.isEmpty ? output.stderr : parsed.finalText
+            CueLogger.shared.error("claude", "[\(request.role.rawValue)] exit=\(output.exitCode) stderr=\(detail.prefix(240))")
+            throw AgentBackendError.nonZeroExit(output.exitCode, detail)
         }
         guard !parsed.finalText.isEmpty else {
             throw AgentBackendError.emptyOutput

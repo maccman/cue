@@ -283,8 +283,13 @@ public actor ClaudePersistentSession {
                 assistantFallback = texts.joined(separator: "\n")
             }
         } else if type == "result" {
-            let final = (obj["result"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? assistantFallback
             let isError = (obj["is_error"] as? Bool) == true
+            let errorDetail = isError
+                ? ClaudeStreamParser.extractResultErrorDetail(from: obj, stderrFallback: stderrTail?.snapshot() ?? "")
+                : ""
+            let final = isError
+                ? (errorDetail.isEmpty ? assistantFallback : errorDetail)
+                : ((obj["result"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? assistantFallback)
             assistantFallback = ""
             let wallMs = Int(Date().timeIntervalSince(activeTurnStartedAt) * 1000)
             let parsed = ClaudeStreamParser.parseStreamJSONResult([line])
@@ -344,8 +349,9 @@ public actor ClaudePersistentSession {
                 pendingContinuation = nil
                 pendingTurnID = nil
                 if isError {
-                    if ClaudeStreamParser.isAuthenticationError(final) {
-                        let loginCommand = ClaudeStreamParser.loginCommand(
+                    let diagnostic = errorDetail.isEmpty ? final : errorDetail
+                    if ClaudeStreamParser.isAuthenticationError(diagnostic) {
+                        let loginCommand = ClaudeCLIBackend.loginCommand(
                             resolvedExecutable: resolvedExecutablePath ?? "claude",
                             cliPathOverride: cliPathOverride
                         )
@@ -358,8 +364,8 @@ public actor ClaudePersistentSession {
                         tearDownProcess()
                         cont.resume(throwing: authError)
                     } else {
-                        CueLogger.shared.error("claude", "[\(activeTurnLabel)] result error: \(final.prefix(240))")
-                        cont.resume(throwing: AgentBackendError.nonZeroExit(1, final))
+                        CueLogger.shared.error("claude", "[\(activeTurnLabel)] result error: \(diagnostic.prefix(240))")
+                        cont.resume(throwing: AgentBackendError.resultError(diagnostic))
                     }
                 } else {
                     cont.resume(returning: final)
