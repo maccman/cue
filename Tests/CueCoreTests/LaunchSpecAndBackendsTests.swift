@@ -346,16 +346,20 @@ struct LaunchSpecAndBackendsTests {
 
         // AgentBackendError.authenticationRequired produces clean login instructions.
         #expect(
-            AgentBackendError.authenticationRequired("codex").localizedDescription
+            AgentBackendError.authenticationRequired(provider: "Codex", loginCommand: "codex login").localizedDescription
                 .contains("Run `codex login`")
         )
         #expect(
-            AgentBackendError.authenticationRequired("/opt/homebrew/bin/codex").localizedDescription
+            AgentBackendError.authenticationRequired(provider: "Codex", loginCommand: "/opt/homebrew/bin/codex login").localizedDescription
                 .contains("Run `/opt/homebrew/bin/codex login`")
         )
         #expect(
-            AgentBackendError.authenticationRequired("'/opt/test user/bin/codex'").localizedDescription
+            AgentBackendError.authenticationRequired(provider: "Codex", loginCommand: "'/opt/test user/bin/codex' login").localizedDescription
                 .contains("Run `'/opt/test user/bin/codex' login`")
+        )
+        #expect(
+            AgentBackendError.authenticationRequired(provider: "Claude", loginCommand: "claude auth login").localizedDescription
+                .contains("Claude authentication failed. Run `claude auth login`")
         )
 
         // End-to-end: a 401 failure with a custom Codex path containing a space quotes the resolved path in the error.
@@ -385,13 +389,165 @@ struct LaunchSpecAndBackendsTests {
             _ = try await backend.run(request)
             Issue.record("Expected authenticationRequired error.")
         } catch let error as AgentBackendError {
-            guard case .authenticationRequired(let command) = error else {
+            guard case .authenticationRequired(let provider, let loginCommand) = error else {
                 Issue.record("Expected authenticationRequired, got \(error)")
                 return
             }
-            #expect(command == "'\(executable.path)'")
+            #expect(provider == "Codex")
+            #expect(loginCommand == "'\(executable.path)' login")
             #expect(error.localizedDescription.contains("Run `'\(executable.path)' login`"))
         }
+    }
+
+    @Test("Claude one-shot backend throws authenticationRequired and nonZeroExit on is_error results")
+    func claudeOneShotErrorAndAuthDetection() async throws {
+        // Stream parser captures is_error and classifies Claude auth error signatures.
+        let authLine = #"{"type":"result","subtype":"success","is_error":true,"result":"Failed to authenticate: OAuth session expired and could not be refreshed"}"#
+        let parsedAuth = ClaudeStreamParser.parseStreamJSONResult([authLine])
+        #expect(parsedAuth.isError)
+        #expect(ClaudeStreamParser.isAuthenticationError(parsedAuth.finalText))
+        #expect(ClaudeStreamParser.isAuthenticationError("Not logged in · Please run /login"))
+        #expect(ClaudeStreamParser.isAuthenticationError("Invalid API key"))
+        #expect(!ClaudeStreamParser.isAuthenticationError(#"{"should_speak":false}"#))
+        #expect(ClaudeStreamParser.loginCommand(resolvedExecutable: "/opt/homebrew/bin/claude", cliPathOverride: "") == "claude auth login")
+        #expect(ClaudeStreamParser.loginCommand(resolvedExecutable: "/opt/bin/claude", cliPathOverride: "/opt/bin/claude") == "/opt/bin/claude auth login")
+        #expect(ClaudeStreamParser.loginCommand(resolvedExecutable: "/opt/my bin/claude", cliPathOverride: "/opt/my bin/claude") == "'/opt/my bin/claude' auth login")
+
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("claude auth test \(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        // 1. Auth failure with non-empty result text + exit 1 must throw authenticationRequired (never silent success).
+        let authScript = directory.appendingPathComponent("claude-auth-fail")
+        try """
+        #!/bin/sh
+        echo '{"type":"result","subtype":"success","is_error":true,"result":"Failed to authenticate: OAuth session expired and could not be refreshed"}'
+        exit 1
+        """.write(to: authScript, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: authScript.path)
+
+        let authBackend = ClaudeCLIBackend(cliPathOverride: authScript.path)
+        let req = AgentRunRequest(
+            role: .preCallBrief,
+            prompt: "Brief",
+            systemPrompt: "",
+            allowTools: false,
+            workingDirectory: directory.path
+        )
+        do {
+            _ = try await authBackend.run(req)
+            Issue.record("Expected authenticationRequired error.")
+        } catch let error as AgentBackendError {
+            guard case .authenticationRequired(let provider, let loginCommand) = error else {
+                Issue.record("Expected authenticationRequired, got \(error)")
+                return
+            }
+            #expect(provider == "Claude")
+            #expect(loginCommand == "'\(authScript.path)' auth login")
+            #expect(error.localizedDescription.contains("Claude authentication failed"))
+        }
+
+        // 2. Non-auth is_error=true result must throw nonZeroExit rather than returning error text as JSON.
+        let genericErrScript = directory.appendingPathComponent("claude-generic-err")
+        try """
+        #!/bin/sh
+        echo '{"type":"result","subtype":"error","is_error":true,"result":"Internal server error"}'
+        exit 0
+        """.write(to: genericErrScript, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: genericErrScript.path)
+
+        let genericBackend = ClaudeCLIBackend(cliPathOverride: genericErrScript.path)
+        do {
+            _ = try await genericBackend.run(req)
+            Issue.record("Expected nonZeroExit error on is_error=true.")
+        } catch let error as AgentBackendError {
+            guard case .nonZeroExit(_, let detail) = error else {
+                Issue.record("Expected nonZeroExit, got \(error)")
+                return
+            }
+            #expect(detail.contains("Internal server error"))
+        }
+    }
+
+    @Test("ClaudeCLIBackend.isAuthenticated parses auth status JSON safely")
+    func claudeAuthStatusParsing() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("claude-status-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let loggedInScript = directory.appendingPathComponent("claude-in")
+        try """
+        #!/bin/sh
+        echo '{"loggedIn":true,"authMethod":"oauth"}'
+        """.write(to: loggedInScript, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: loggedInScript.path)
+
+        let loggedOutScript = directory.appendingPathComponent("claude-out")
+        try """
+        #!/bin/sh
+        echo '{"loggedIn":false,"authMethod":"none"}'
+        """.write(to: loggedOutScript, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: loggedOutScript.path)
+
+        let invalidScript = directory.appendingPathComponent("claude-invalid")
+        try """
+        #!/bin/sh
+        echo 'unknown subcommand'
+        exit 1
+        """.write(to: invalidScript, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: invalidScript.path)
+
+        #expect(await ClaudeCLIBackend.isAuthenticated(executable: loggedInScript.path) == true)
+        #expect(await ClaudeCLIBackend.isAuthenticated(executable: loggedOutScript.path) == false)
+        #expect(await ClaudeCLIBackend.isAuthenticated(executable: invalidScript.path) == nil)
+        #expect(await ClaudeCLIBackend.isAuthenticated(executable: directory.appendingPathComponent("missing").path) == nil)
+    }
+
+    @Test("ClaudePersistentSession surfaces is_error auth failure, tears down stale process, and recovers on next turn")
+    func claudePersistentSessionAuthFailureAndRecovery() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("claude-persistent-auth-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let markerFile = directory.appendingPathComponent("authenticated")
+        let script = directory.appendingPathComponent("claude-persistent-mock")
+        // First run (no marker): emit is_error auth failure; second run (marker exists): emit valid response.
+        try """
+        #!/bin/sh
+        while IFS= read -r line; do
+          if [ -f "\(markerFile.path)" ]; then
+            echo '{"type":"result","subtype":"success","is_error":false,"result":"{\\"should_speak\\":false}"}'
+          else
+            echo '{"type":"result","subtype":"success","is_error":true,"result":"Failed to authenticate: OAuth session expired and could not be refreshed"}'
+          fi
+        done
+        """.write(to: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+
+        let session = ClaudePersistentSession(
+            cliPathOverride: script.path,
+            systemPrompt: "Test",
+            workingDirectory: directory.path
+        )
+
+        // 1. prewarm() returns authenticationRequired and tears down the unauthenticated subprocess.
+        let prewarmError = await session.prewarm()
+        guard let authError = prewarmError as? AgentBackendError,
+              case .authenticationRequired(let provider, _) = authError else {
+            Issue.record("Expected authenticationRequired from prewarm, got \(String(describing: prewarmError))")
+            return
+        }
+        #expect(provider == "Claude")
+        #expect(await session.needsFreshContext() == true)
+
+        // 2. Simulate the user running `claude auth login` -> next turn spawns fresh process and succeeds.
+        try "ok".write(to: markerFile, atomically: true, encoding: .utf8)
+        let recovered = try await session.sendTurn("Hello", label: "coach")
+        #expect(recovered == #"{"should_speak":false}"#)
+        await session.stop()
     }
 
     @Test("Claude speed and thinking choices apply to both launch formats", arguments: [false, true])

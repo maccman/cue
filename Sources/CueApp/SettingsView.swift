@@ -27,6 +27,7 @@ struct SettingsView: View {
         claudePath: nil,
         codexPath: nil
     )
+    @State private var claudeAuthCheckTask: Task<Void, Never>?
 
     var body: some View {
         TabView {
@@ -44,6 +45,10 @@ struct SettingsView: View {
         .onAppear {
             refreshReadiness()
             refreshMemoryStats()
+        }
+        .onDisappear {
+            claudeAuthCheckTask?.cancel()
+            claudeAuthCheckTask = nil
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             refreshReadiness()
@@ -212,11 +217,7 @@ struct SettingsView: View {
                             status: readiness.calendar,
                             helpText: calendarHelpText(status: readiness.calendar)
                         )
-                        readinessPill(
-                            title: "Claude",
-                            status: cliStatus(path: readiness.claudePath, required: settingsStore.settings.backendChoice != .codexOnly),
-                            helpText: readiness.claudePath ?? "Claude CLI not found on PATH"
-                        )
+                        claudeReadinessPill
                         readinessPill(
                             title: "Codex",
                             status: cliStatus(path: readiness.codexPath, required: settingsStore.settings.backendChoice == .codexOnly),
@@ -252,6 +253,25 @@ struct SettingsView: View {
         .init(id: "fable", name: "Fable"),
         .init(id: "claude-fable-5-2", name: "Fable 5.2")
     ]
+
+    private var claudeReadinessPill: some View {
+        let required = settingsStore.settings.backendChoice != .codexOnly
+        let status: ReadinessStatus
+        let helpText: String
+        if let claudePath = readiness.claudePath {
+            if readiness.claudeAuthenticated == false {
+                status = required ? .needsAttention : .pending
+                helpText = "Claude CLI is signed out — run 'claude auth login' in Terminal"
+            } else {
+                status = .ready
+                helpText = claudePath
+            }
+        } else {
+            status = cliStatus(path: nil, required: required)
+            helpText = "Claude CLI not found on PATH"
+        }
+        return readinessPill(title: "Claude", status: status, helpText: helpText)
+    }
 
     @ViewBuilder
     private var speechReadinessPill: some View {
@@ -1063,9 +1083,25 @@ struct SettingsView: View {
     // MARK: - Helpers
 
     private func refreshReadiness() {
-        readiness = SystemReadinessSnapshot.evaluate(settings: settingsStore.settings)
+        let previous = readiness
+        let evaluated = SystemReadinessSnapshot.evaluate(settings: settingsStore.settings)
+        let preservedAuth = previous.claudePath == evaluated.claudePath ? previous.claudeAuthenticated : nil
+        readiness = evaluated.withClaudeAuthenticated(preservedAuth)
         if readiness.calendar != .pending {
             calendarAccessFeedback = nil
+        }
+
+        claudeAuthCheckTask?.cancel()
+        guard let claudePath = evaluated.claudePath else {
+            claudeAuthCheckTask = nil
+            return
+        }
+        claudeAuthCheckTask = Task {
+            let authenticated = await ClaudeCLIBackend.isAuthenticated(executable: claudePath)
+            guard !Task.isCancelled else { return }
+            if readiness.claudePath == claudePath {
+                readiness = readiness.withClaudeAuthenticated(authenticated)
+            }
         }
     }
 

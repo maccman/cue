@@ -256,6 +256,7 @@ struct SystemReadinessSnapshot: Equatable, Sendable {
     let claudePath: String?
     let codexPath: String?
     let missingSpeechModelName: String?
+    let claudeAuthenticated: Bool?
 
     init(
         microphone: ReadinessStatus,
@@ -263,7 +264,8 @@ struct SystemReadinessSnapshot: Equatable, Sendable {
         calendar: ReadinessStatus = .pending,
         claudePath: String?,
         codexPath: String?,
-        missingSpeechModelName: String? = nil
+        missingSpeechModelName: String? = nil,
+        claudeAuthenticated: Bool? = nil
     ) {
         self.microphone = microphone
         self.speechRecognition = speechRecognition
@@ -271,6 +273,19 @@ struct SystemReadinessSnapshot: Equatable, Sendable {
         self.claudePath = claudePath
         self.codexPath = codexPath
         self.missingSpeechModelName = missingSpeechModelName
+        self.claudeAuthenticated = claudeAuthenticated
+    }
+
+    func withClaudeAuthenticated(_ authenticated: Bool?) -> SystemReadinessSnapshot {
+        SystemReadinessSnapshot(
+            microphone: microphone,
+            speechRecognition: speechRecognition,
+            calendar: calendar,
+            claudePath: claudePath,
+            codexPath: codexPath,
+            missingSpeechModelName: missingSpeechModelName,
+            claudeAuthenticated: authenticated
+        )
     }
 
     var hasAnyCLI: Bool {
@@ -294,6 +309,10 @@ struct SystemReadinessSnapshot: Equatable, Sendable {
         case .hybridClaudeCodex:
             return claudePath == nil && codexPath == nil
         }
+    }
+
+    func isClaudeAuthMissing(for choice: AgentBackendChoice) -> Bool {
+        choice != .codexOnly && claudePath != nil && claudeAuthenticated == false
     }
 
     var privacySettingsURL: URL? {

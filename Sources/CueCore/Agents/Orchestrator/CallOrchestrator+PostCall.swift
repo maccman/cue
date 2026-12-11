@@ -52,12 +52,18 @@ extension CallOrchestrator {
                 includeCloudMCPServers: false,
                 includeUserSkills: false
             )
-            if let resp = try? await backend.run(req, onStatus: nil),
-               let parsed = PromptTemplates.decodeJSON(PostCallSummaryOutput.self, from: resp.text) {
-                summaryTitle = parsed.title
-                summaryText = parsed.summary
-                decisions = parsed.keyDecisions ?? []
-                actions = parsed.actionItems ?? []
+            do {
+                let resp = try await backend.run(req, onStatus: nil)
+                clearAuthErrorIfRecovered()
+                if let parsed = PromptTemplates.decodeJSON(PostCallSummaryOutput.self, from: resp.text) {
+                    summaryTitle = parsed.title
+                    summaryText = parsed.summary
+                    decisions = parsed.keyDecisions ?? []
+                    actions = parsed.actionItems ?? []
+                }
+            } catch {
+                handleBackendError(error, source: "postCallSummary")
+                CueLogger.shared.warn("postcall", "Post-call summary failed: \(error.localizedDescription)")
             }
         }
 

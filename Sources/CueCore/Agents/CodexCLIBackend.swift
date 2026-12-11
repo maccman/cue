@@ -246,7 +246,10 @@ public final class CodexCLIBackend: AgentBackend, @unchecked Sendable {
                     resolvedExecutable: executable,
                     cliPathOverride: cliPathOverride
                 )
-                let error = AgentBackendError.authenticationRequired(loginExecutable)
+                let error = AgentBackendError.authenticationRequired(
+                    provider: "Codex",
+                    loginCommand: "\(loginExecutable) login"
+                )
                 CueLogger.shared.error("codex", "[\(request.role.rawValue)] \(error.localizedDescription)")
                 throw error
             }

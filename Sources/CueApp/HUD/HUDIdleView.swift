@@ -15,8 +15,12 @@ struct HUDIdleView: View {
         readiness.activeCLIMissing(for: backendChoice)
     }
 
+    private var claudeAuthMissing: Bool {
+        readiness.isClaudeAuthMissing(for: backendChoice)
+    }
+
     private var hasReadinessWarning: Bool {
-        state == .idle && (readiness.hasDeniedPermission || cliMissing || readiness.isSpeechModelMissing)
+        state == .idle && (readiness.hasDeniedPermission || cliMissing || claudeAuthMissing || readiness.isSpeechModelMissing)
     }
 
     var body: some View {
@@ -162,12 +166,25 @@ struct HUDIdleView: View {
                 if cliMissing {
                     readinessLine(missingCLIMessage)
                 }
+                if claudeAuthMissing {
+                    readinessLine("Claude CLI is signed out. Run `claude auth login` in Terminal.")
+                }
             }
 
             HStack(spacing: 8) {
                 if readiness.hasDeniedPermission {
                     Button("Open Privacy Settings") {
                         SystemReadinessSnapshot.openPrivacySettings(for: readiness)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+
+                if claudeAuthMissing {
+                    Button("Copy Login Command") {
+                        let pasteboard = NSPasteboard.general
+                        pasteboard.clearContents()
+                        pasteboard.setString("claude auth login", forType: .string)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)

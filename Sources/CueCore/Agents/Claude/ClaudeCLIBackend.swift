@@ -20,6 +20,33 @@ public final class ClaudeCLIBackend: AgentBackend, @unchecked Sendable {
         self.thinkingLevel = thinkingLevel
     }
 
+    /// Queries `claude auth status` to check whether Claude Code is currently logged in.
+    /// Returns `true` when authenticated, `false` when explicitly signed out, and `nil` if
+    /// the check timed out, failed to run, or returned unrecognized output.
+    public static func isAuthenticated(executable: String) async -> Bool? {
+        struct AuthStatus: Decodable {
+            let loggedIn: Bool
+        }
+
+        guard let output = try? await SubprocessRunner.run(
+            executable: executable,
+            arguments: ["auth", "status"],
+            workingDirectory: FileManager.default.homeDirectoryForCurrentUser.path,
+            timeoutSeconds: 3,
+            onLine: { _ in }
+        ), !output.stdoutTruncated else {
+            return nil
+        }
+
+        let raw = output.stdoutLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty,
+              let data = raw.data(using: .utf8),
+              let status = try? JSONDecoder().decode(AuthStatus.self, from: data) else {
+            return nil
+        }
+        return status.loggedIn
+    }
+
     public func run(
         _ request: AgentRunRequest,
         onStatus: (@Sendable (String) -> Void)? = nil
@@ -68,7 +95,7 @@ public final class ClaudeCLIBackend: AgentBackend, @unchecked Sendable {
             )
         }
 
-        let parsed = Self.parseStreamJSONLines(output.stdoutLines)
+        let parsed = ClaudeStreamParser.parseStreamJSONResult(output.stdoutLines)
         let durationMs = Int(Date().timeIntervalSince(startedAt) * 1000)
 
         if !parsed.telemetry.permissionDenials.isEmpty {
@@ -109,6 +136,9 @@ public final class ClaudeCLIBackend: AgentBackend, @unchecked Sendable {
             if !parsed.telemetry.permissionDenials.isEmpty {
                 traceMeta["permission_denials"] = parsed.telemetry.permissionDenials.joined(separator: " | ")
             }
+            if parsed.isError {
+                traceMeta["is_error"] = "true"
+            }
             if output.exitCode != 0 && !output.stderr.isEmpty {
                 traceMeta["stderr"] = String(output.stderr.prefix(1_000))
             }
@@ -125,9 +155,25 @@ public final class ClaudeCLIBackend: AgentBackend, @unchecked Sendable {
             )
         }
 
-        if output.exitCode != 0 && parsed.finalText.isEmpty {
-            CueLogger.shared.error("claude", "[\(request.role.rawValue)] exit=\(output.exitCode) stderr=\(output.stderr.prefix(240))")
-            throw AgentBackendError.nonZeroExit(output.exitCode, output.stderr)
+        let diagnostic = parsed.finalText.isEmpty ? output.stderr : parsed.finalText
+        if parsed.isError || output.exitCode != 0 {
+            if ClaudeStreamParser.isAuthenticationError(diagnostic)
+                || ClaudeStreamParser.isAuthenticationError(output.stderr) {
+                let error = AgentBackendError.authenticationRequired(
+                    provider: "Claude",
+                    loginCommand: ClaudeStreamParser.loginCommand(
+                        resolvedExecutable: executable,
+                        cliPathOverride: cliPathOverride
+                    )
+                )
+                CueLogger.shared.error("claude", "[\(request.role.rawValue)] \(error.localizedDescription)")
+                throw error
+            }
+            CueLogger.shared.error(
+                "claude",
+                "[\(request.role.rawValue)] exit=\(output.exitCode) isError=\(parsed.isError) \(diagnostic.prefix(240))"
+            )
+            throw AgentBackendError.nonZeroExit(output.exitCode, diagnostic)
         }
         guard !parsed.finalText.isEmpty else {
             throw AgentBackendError.emptyOutput

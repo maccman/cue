@@ -22,6 +22,7 @@ public actor ClaudePersistentSession {
     private let thinkingLevel: ClaudeThinkingLevel
 
     private var process: Process?
+    private var resolvedExecutablePath: String?
     private var activeProcessID: UUID?
     public private(set) var processGeneration: UInt64 = 0
     private var turnsInCurrentProcess: Int = 0
@@ -31,7 +32,7 @@ public actor ClaudePersistentSession {
     private var stderrTail: BoundedStderrTailBuffer?
     private var readerTask: Task<Void, Never>?
     private var timeoutTask: Task<Void, Never>?
-    private var inFlightPrewarmTask: Task<Void, Never>?
+    private var inFlightPrewarmTask: Task<Error?, Never>?
     private var inFlightPrewarmID: UUID?
     private var pendingContinuation: CheckedContinuation<String, Error>?
     private var pendingTurnID: UInt64?
@@ -98,34 +99,36 @@ public actor ClaudePersistentSession {
 
     /// Starts the persistent subprocess and sends a tiny warm-up ping if not yet warmed,
     /// so turn 1 of the call hits a warm process and cached prompt prefix.
-    public func prewarm() async {
+    /// Returns any error encountered during prewarm (for example authentication failures) so callers
+    /// can surface it immediately.
+    @discardableResult
+    public func prewarm() async -> Error? {
         if isWarmed, let proc = process, proc.isRunning {
-            return
+            return nil
         }
         if let existing = inFlightPrewarmTask {
-            await existing.value
-            return
+            return await existing.value
         }
-        guard !isBusy else { return }
+        guard !isBusy else { return nil }
 
         let prewarmID = UUID()
         inFlightPrewarmID = prewarmID
-        let task = Task { [weak self] in
-            guard let self else { return }
-            await self.runPrewarmPing(id: prewarmID)
+        let task = Task<Error?, Never> { [weak self] in
+            guard let self else { return nil }
+            return await self.runPrewarmPing(id: prewarmID)
         }
         inFlightPrewarmTask = task
-        await task.value
+        return await task.value
     }
 
-    private func runPrewarmPing(id: UUID) async {
+    private func runPrewarmPing(id: UUID) async -> Error? {
         defer {
             if inFlightPrewarmID == id {
                 inFlightPrewarmTask = nil
                 inFlightPrewarmID = nil
             }
         }
-        guard !Task.isCancelled, inFlightPrewarmID == id, !isBusy else { return }
+        guard !Task.isCancelled, inFlightPrewarmID == id, !isBusy else { return nil }
         let label = allowTools ? "prewarm.research" : "prewarm.coach"
         let started = Date()
         do {
@@ -140,9 +143,11 @@ public actor ClaudePersistentSession {
             let ms = Int(Date().timeIntervalSince(started) * 1000)
             CueLogger.shared.info("prewarm", "[\(label)] ready in \(ms)ms (model=\(model ?? "default"))")
             CueLogger.shared.recordMetric(stage: label, durationMs: ms, fields: ["model": model ?? "default"])
+            return nil
         } catch {
             isWarmed = false
             CueLogger.shared.warn("prewarm", "[\(label)] failed: \(error.localizedDescription)")
+            return error
         }
     }
 
@@ -247,6 +252,7 @@ public actor ClaudePersistentSession {
 
         let procID = UUID()
         self.process = proc
+        self.resolvedExecutablePath = executable
         self.activeProcessID = procID
         self.processGeneration &+= 1
         self.turnsInCurrentProcess = 0
@@ -278,9 +284,10 @@ public actor ClaudePersistentSession {
             }
         } else if type == "result" {
             let final = (obj["result"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? assistantFallback
+            let isError = (obj["is_error"] as? Bool) == true
             assistantFallback = ""
             let wallMs = Int(Date().timeIntervalSince(activeTurnStartedAt) * 1000)
-            let parsed = ClaudeStreamParser.parseStreamJSONLines([line])
+            let parsed = ClaudeStreamParser.parseStreamJSONResult([line])
             if !parsed.telemetry.permissionDenials.isEmpty {
                 CueLogger.shared.warn(
                     "claude",
@@ -304,6 +311,9 @@ public actor ClaudePersistentSession {
             ]
             if parsed.telemetry.hitMaxTurns {
                 metricFields["hit_max_turns"] = "true"
+            }
+            if isError {
+                metricFields["is_error"] = "true"
             }
             CueLogger.shared.recordMetric(
                 stage: "claude.\(activeTurnLabel)",
@@ -333,7 +343,27 @@ public actor ClaudePersistentSession {
             if let cont = pendingContinuation {
                 pendingContinuation = nil
                 pendingTurnID = nil
-                cont.resume(returning: final)
+                if isError {
+                    if ClaudeStreamParser.isAuthenticationError(final) {
+                        let loginCommand = ClaudeStreamParser.loginCommand(
+                            resolvedExecutable: resolvedExecutablePath ?? "claude",
+                            cliPathOverride: cliPathOverride
+                        )
+                        let authError = AgentBackendError.authenticationRequired(
+                            provider: "Claude",
+                            loginCommand: loginCommand
+                        )
+                        CueLogger.shared.error("claude", "[\(activeTurnLabel)] \(authError.localizedDescription)")
+                        // Tear down the unauthenticated subprocess so the next turn picks up fresh OAuth credentials.
+                        tearDownProcess()
+                        cont.resume(throwing: authError)
+                    } else {
+                        CueLogger.shared.error("claude", "[\(activeTurnLabel)] result error: \(final.prefix(240))")
+                        cont.resume(throwing: AgentBackendError.nonZeroExit(1, final))
+                    }
+                } else {
+                    cont.resume(returning: final)
+                }
             }
         }
     }
@@ -398,7 +428,7 @@ public actor ClaudePersistentSession {
     ) async throws -> String {
         if let prewarmTask = inFlightPrewarmTask {
             let waitStart = Date()
-            await prewarmTask.value
+            _ = await prewarmTask.value
             let waitMs = Int(Date().timeIntervalSince(waitStart) * 1000)
             if waitMs > 50 {
                 CueLogger.shared.info("claude", "[\(label)] waited \(waitMs)ms for prewarm to finish")

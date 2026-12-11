@@ -164,7 +164,7 @@ public struct AgentRunResponse: Sendable {
 
 public enum AgentBackendError: LocalizedError, Sendable {
     case cliNotFound(String)
-    case authenticationRequired(String)
+    case authenticationRequired(provider: String, loginCommand: String)
     case processLaunchFailed(String)
     case nonZeroExit(Int32, String)
     case timedOut(Double)
@@ -174,8 +174,8 @@ public enum AgentBackendError: LocalizedError, Sendable {
         switch self {
         case .cliNotFound(let name):
             return "Could not find the `\(name)` CLI on your PATH. Install `\(name)` or set its explicit path in Cue Settings."
-        case .authenticationRequired(let command):
-            return "Codex authentication failed. Run `\(command) login` or check the credentials for your configured provider."
+        case .authenticationRequired(let provider, let loginCommand):
+            return "\(provider) authentication failed. Run `\(loginCommand)` in Terminal or check the credentials for your configured provider."
         case .processLaunchFailed(let detail):
             return "Failed to launch CLI process: \(detail)"
         case .nonZeroExit(let code, let stderr):

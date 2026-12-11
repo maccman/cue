@@ -111,6 +111,7 @@ public final class CallOrchestrator {
     @ObservationIgnored internal var lastCoachNudgeAt: Date?
     @ObservationIgnored internal var preemptorCardUpdateState: [UUID: (lastUpdatedAt: Date, updateCount: Int)] = [:]
     @ObservationIgnored internal var activeExportPath: String?
+    @ObservationIgnored private var activeAuthErrorMessage: String?
     @ObservationIgnored internal var testAudioStreamsProvider: (() async throws -> DualAudioStreams)?
     @ObservationIgnored internal var pendingStartupUpdates: [TranscriptionUpdate] = []
     @ObservationIgnored internal var pendingGraceSegments: [TranscriptSegment] = []
@@ -215,6 +216,7 @@ public final class CallOrchestrator {
         sessionGeneration &+= 1
         let startGeneration = sessionGeneration
         errorMessage = nil
+        activeAuthErrorMessage = nil
         remoteSilentWarning = false
         lastReport = nil
         lastMemoryStatusMessage = nil
@@ -434,6 +436,7 @@ public final class CallOrchestrator {
         resumableMarkdownPath = nil
         resumableEndedAt = nil
         errorMessage = nil
+        activeAuthErrorMessage = nil
         remoteSilentWarning = false
         state = .starting
         sessionGeneration &+= 1
@@ -761,23 +764,48 @@ public final class CallOrchestrator {
         let coachSession = persistentCoachSession
         let researchSession = warmResearchSession
         let enableTier0 = settings.useOnDeviceExtractor
+        let expectedGeneration = sessionGeneration
         prewarmTask?.cancel()
-        prewarmTask = Task {
+        prewarmTask = Task { [weak self] in
             if enableTier0 {
                 await extractor.prewarm()
             }
-            async let warmCoach: Void = {
+            async let coachError: Error? = {
                 if let coachSession {
-                    await coachSession.prewarm()
+                    return await coachSession.prewarm()
                 }
+                return nil
             }()
-            async let warmResearch: Void = {
+            async let researchError: Error? = {
                 if let researchSession {
-                    await researchSession.prewarm()
+                    return await researchSession.prewarm()
                 }
+                return nil
             }()
-            _ = await (warmCoach, warmResearch)
+            let (cErr, rErr) = await (coachError, researchError)
+            guard let self, self.sessionGeneration == expectedGeneration, self.state == .active, !Task.isCancelled else {
+                return
+            }
+            for err in [cErr, rErr].compactMap({ $0 }) {
+                self.handleBackendError(err, source: "prewarm")
+            }
         }
+    }
+
+    internal func handleBackendError(_ error: Error, source: String) {
+        if case .authenticationRequired = error as? AgentBackendError {
+            let message = error.localizedDescription
+            activeAuthErrorMessage = message
+            errorMessage = message
+            CueLogger.shared.error(source, message)
+        }
+    }
+
+    internal func clearAuthErrorIfRecovered() {
+        if let authMsg = activeAuthErrorMessage, errorMessage == authMsg {
+            errorMessage = nil
+        }
+        activeAuthErrorMessage = nil
     }
 
     internal func discardPendingAutoEndState() {
@@ -821,6 +849,7 @@ public final class CallOrchestrator {
             clearSession()
         case .starting, .active:
             errorMessage = nil
+            activeAuthErrorMessage = nil
             dossier = nil
             let clearedIDs = tips.map(\.id)
             tips = []
@@ -865,6 +894,7 @@ public final class CallOrchestrator {
         lastEndedTrackedFamilyKey = nil
         startedAt = nil
         errorMessage = nil
+        activeAuthErrorMessage = nil
         remoteSilentWarning = false
         transcript = []
         volatileLocalText = ""

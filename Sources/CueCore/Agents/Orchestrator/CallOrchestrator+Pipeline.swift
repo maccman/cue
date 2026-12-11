@@ -441,6 +441,7 @@ extension CallOrchestrator {
             }
 
             guard state == .active, !Task.isCancelled else { return }
+            clearAuthErrorIfRecovered()
 
             let elapsedMs = Int(Date().timeIntervalSince(turnStart) * 1000)
             guard let parsed = PromptTemplates.decodeJSON(CoachTurnOutput.self, from: rawText) else {
@@ -512,6 +513,7 @@ extension CallOrchestrator {
             // Roll back transcript cursor on transient error so speech isn't silently lost
             if state == .active {
                 await contextStore.rollbackTranscriptCursor(to: previousCursor)
+                handleBackendError(error, source: "coach")
             }
             CueLogger.shared.warn("coach", "Turn error: \(error.localizedDescription)")
         }
@@ -621,6 +623,7 @@ extension CallOrchestrator {
         do {
             let response = try await backend.run(req, onStatus: nil)
             guard state == .active, !Task.isCancelled else { return }
+            clearAuthErrorIfRecovered()
             guard let parsed = PromptTemplates.decodeJSON(PreemptorOutput.self, from: response.text) else {
                 return
             }
@@ -647,7 +650,9 @@ extension CallOrchestrator {
                 )
             }
         } catch {
-            // Non-fatal
+            if state == .active {
+                handleBackendError(error, source: "preemptor")
+            }
         }
     }
 }

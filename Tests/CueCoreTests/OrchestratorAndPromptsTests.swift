@@ -2907,4 +2907,37 @@ struct OrchestratorAndPromptsTests {
         #expect(orchestrator.transcript.map(\.text) == ["Opening greeting.", "Agenda review."])
         #expect(await orchestrator.contextStore.allSegments().map(\.text) == ["Opening greeting.", "Agenda review."])
     }
+
+    @MainActor
+    @Test("CallOrchestrator surfaces authentication errors in HUD banner and auto-clears on recovery")
+    func orchestratorSurfacesAndRecoversFromAuthError() async {
+        let suite = "test-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = SettingsStore(userDefaults: defaults)
+        let orchestrator = CallOrchestrator(settingsStore: store)
+
+        // Non-auth transient errors do not pollute the HUD error banner.
+        orchestrator.handleBackendError(AgentBackendError.timedOut(20), source: "coach")
+        #expect(orchestrator.errorMessage == nil)
+
+        // Auth error sets errorMessage immediately.
+        let authErr = AgentBackendError.authenticationRequired(
+            provider: "Claude",
+            loginCommand: "claude auth login"
+        )
+        orchestrator.handleBackendError(authErr, source: "prewarm")
+        #expect(orchestrator.errorMessage?.contains("Claude authentication failed") == true)
+        #expect(orchestrator.errorMessage?.contains("claude auth login") == true)
+
+        // Recovery clears the auth banner once a subsequent turn succeeds.
+        orchestrator.clearAuthErrorIfRecovered()
+        #expect(orchestrator.errorMessage == nil)
+
+        // If a different (non-auth) error replaced errorMessage, recovery does not wipe it.
+        orchestrator.handleBackendError(authErr, source: "coach")
+        orchestrator.errorMessage = "Audio capture failed"
+        orchestrator.clearAuthErrorIfRecovered()
+        #expect(orchestrator.errorMessage == "Audio capture failed")
+    }
 }
