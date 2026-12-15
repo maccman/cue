@@ -103,9 +103,3 @@ Cue includes a native GitHub Releases updater (`ReleaseUpdater`) targeting `macc
 4. **Code signature verification**: Extracts into a temporary directory via `ditto -x -k` and runs `codesign --verify --deep --strict` on the staged `Cue.app`.
 5. **Team ID continuity**: Inspects `codesign -dv` on the currently running `Cue.app`. If the installed app carries a Developer ID `TeamIdentifier`, the downloaded update must carry the exact same `TeamIdentifier`, preventing signing-identity downgrade or substitution attacks.
 6. **Atomic swap with rollback**: Terminates managed helper processes, waits for the current PID to exit, atomically swaps the `.app` bundle (rolling back to a backup copy if replacement fails), and relaunches Cue.
-
-## Signing Daybreak
-
-The separate **Sign Daybreak** workflow can only be dispatched on the default branch by the repository owner. It accepts a proposed version tag and the full commit SHA at the tip of the owner's Daybreak main branch. It verifies the repository ID and passing CI before building without secrets. A fresh Mac runs only Cue's signing script, validates the app and signs and notarizes it using the existing Apple credentials.
-
-This workflow has read-only repository permissions. It returns a ZIP and DMG as a workflow artifact for 14 days. It cannot publish either product. Daybreak's release command handles the transfer and publication. Cue's own release workflow is independent. When rotating Daybreak's public Sparkle key or changing the bundled framework layout, review the checks in `scripts/sign-daybreak.sh`.
